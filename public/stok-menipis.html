@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stok Menipis - WarungDB</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="stok-menipis.js" defer></script>
+    <script src="navigation.js" defer></script>
+</head>
+<body>
+    <main class="container">
+        <h1>Stok Menipis</h1>
+        <p>
+            Daftar barang yang stoknya telah mencapai atau berada
+            di bawah batas minimum.
+        </p>
+
+        <nav id="menu-utama" aria-label="Navigasi utama"></nav>
+
+        <section>
+            <h2>Ringkasan</h2>
+
+            <p>
+                Barang perlu diperiksa:
+                <strong id="jumlah-barang">0</strong>
+            </p>
+
+            <p>
+                Barang kehabisan stok:
+                <strong id="jumlah-habis">0</strong>
+            </p>
+
+            <p>
+                Perkiraan total modal pembelian ulang:
+                <strong id="total-rekomendasi">Rp0</strong>
+            </p>
+
+            <button id="muat-ulang" type="button">
+                Muat Ulang
+            </button>
+
+            <p id="pesan" role="status" aria-live="polite"></p>
+        </section>
+
+        <section>
+            <h2>Daftar Barang</h2>
+
+            <div style="overflow-x: auto;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Nama Barang</th>
+                            <th>Stok Saat Ini</th>
+                            <th>Stok Minimum</th>
+                            <th>Status</th>
+                            <th>Saran Beli</th>
+                            <th>Harga Beli/Unit</th>
+                            <th>Perkiraan Modal</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="daftar-barang">
+                        <tr>
+                            <td colspan="7">Memuat data stok...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

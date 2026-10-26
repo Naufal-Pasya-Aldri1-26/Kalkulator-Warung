@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="id">
 <head>
@@ -6,11 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>WarungDB - Manajemen Barang</title>
     <link rel="stylesheet" href="style.css">
+    <script src="navigation.js" defer></script>
 </head>
 <body>
 <main>
     <h1>WarungDB</h1>
     <p class="muted">Kelola stok, modal, dan potensi laba warung.</p>
+    <nav id="menu-utama" aria-label="Navigasi utama"></nav>
 
     <section class="summary">
         <div class="card">
@@ -46,6 +47,21 @@
                 <label for="stok">Jumlah stok</label>
                 <input id="stok" type="number" min="0" step="1" required>
             </div>
+            <div class="form-group">
+                <label for="stok_minimum">Stok Minimum</label>
+                <input
+                    type="number"
+                    id="stok_minimum"
+                    name="stok_minimum"
+                    min="0"
+                    step="1"
+                    value="5"
+                    required
+                >
+                <small>
+                    Barang akan ditandai ketika stoknya mencapai batas ini.
+                </small>
+            </div>  
             <button id="saveButton" type="submit">Tambah Barang</button>
             <button id="cancelButton" class="secondary" type="button" hidden>
                 Batal Edit
@@ -64,11 +80,13 @@
                         <th>Harga Beli</th>
                         <th>Harga Jual</th>
                         <th>Stok</th>
+                        <th>Stok minimum</th>
+                        <th>Status Stok</th>
                         <th>Aksi</th>
                     </tr>
                 </thead>
                 <tbody id="productRows">
-                    <tr><td colspan="5">Memuat data...</td></tr>
+                    <tr><td colspan="7">Memuat data...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -120,7 +138,7 @@
         } catch (error) {
             message.textContent = "Gagal memuat data: " + error.message;
             rows.innerHTML =
-                '<tr><td colspan="5">Data tidak dapat dimuat.</td></tr>';
+                '<tr><td colspan="7">Data tidak dapat dimuat.</td></tr>';
         }
     }
 
@@ -144,7 +162,7 @@
         if (products.length === 0) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 5;
+            td.colSpan = 7;
             td.textContent = "Belum ada barang. Tambahkan barang di atas.";
             tr.appendChild(td);
             rows.appendChild(tr);
@@ -158,7 +176,11 @@
                 p.nama_barang,
                 rupiah(p.harga_beli),
                 rupiah(p.harga_jual),
-                p.stok
+                p.stok,
+                p.stok_minimum ?? 5,
+                Number(p.stok) <= Number(p.stok_minimum ?? 5)
+                    ? "Stok rendah"
+                    : "Aman"
             ]) {
                 const td = document.createElement("td");
                 td.textContent = value;
@@ -192,6 +214,7 @@
         beli.value = p.harga_beli;
         jual.value = p.harga_jual;
         stok.value = p.stok;
+        document.getElementById("stok_minimum").value = p.stok_minimum ?? 5;
 
         document.getElementById("formTitle").textContent = "Edit Barang";
         saveButton.textContent = "Simpan Perubahan";
@@ -216,7 +239,8 @@
             nama_barang: nama.value.trim(),
             harga_beli: beli.value,
             harga_jual: jual.value,
-            stok: stok.value
+            stok: stok.value,
+            stok_minimum: Number(document.getElementById("stok_minimum").value)
         };
 
         if (
@@ -229,7 +253,9 @@
             Number(product.harga_beli) < 0 ||
             Number(product.harga_jual) < 0 ||
             !Number.isInteger(Number(product.stok)) ||
-            Number(product.stok) < 0
+            Number(product.stok) < 0 ||
+            !Number.isInteger(Number(product.stok_minimum)) ||
+            Number(product.stok_minimum) < 0
         ) {
             message.textContent = "Periksa kembali data yang dimasukkan.";
             return;

@@ -70,3 +70,57 @@ th { background: #edf1f3; white-space: nowrap;
 
 @media (max-width: 500px) { body { padding: 12px; } 
 }
+
+.status-stok-rendah {
+    color: #b42318;
+    font-weight: 600;
+}
+
+.status-stok-aman {
+    color: #18794e;
+    font-weight: 600;
+}
+
+#menu-utama {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 20px 0;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #d0d5dd;
+}
+
+#menu-utama a {
+    display: inline-block;
+    padding: 8px 12px;
+    border-radius: 6px;
+    color: #344054;
+    text-decoration: none;
+    transition:
+        background-color 0.2s ease,
+        color 0.2s ease,
+        transform 0.2s ease;
+}
+
+#menu-utama a:hover {
+    background-color: #e8eefc;
+    color: #1d4ed8;
+    transform: scale(1.05);
+}
+
+#menu-utama a.menu-aktif {
+    background-color: #e8eefc;
+    color: #1d4ed8;
+    font-weight: 600;
+}
+
+#menu-utama a:focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #menu-utama a {
+        transition: none;
+    }
+}

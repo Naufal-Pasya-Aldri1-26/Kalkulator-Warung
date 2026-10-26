@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard - WarungDB</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="dashboard.js" defer></script>
+    <script src="navigation.js" defer></script>
+</head>
+<body>
+    <main class="container">
+        <h1>Dashboard WarungDB</h1>
+        <p>Ringkasan persediaan, penjualan, modal, dan biaya warung.</p>
+
+        <nav id="menu-utama" aria-label="Navigasi utama"></nav>
+
+        <p id="pesan" role="status" aria-live="polite">
+            Memuat data dashboard...
+        </p>
+
+        <section>
+            <h2>Persediaan Saat Ini</h2>
+
+            <p>
+                Jenis barang:
+                <strong id="jumlah-jenis-barang">-</strong>
+            </p>
+
+            <p>
+                Total unit dalam stok:
+                <strong id="total-unit-stok">-</strong>
+            </p>
+
+            <p>
+                Perkiraan modal persediaan:
+                <strong id="nilai-modal-persediaan">-</strong>
+            </p>
+
+            <p>
+                Barang mencapai batas stok minimum:
+                <strong id="jumlah-barang-stok-rendah">-</strong>
+            </p>
+        </section>
+
+        <section>
+            <h2>Ringkasan Hari Ini</h2>
+
+            <p>
+                Pembelian barang dagangan:
+                <strong id="pembelian-hari-ini">-</strong>
+            </p>
+
+            <p>
+                Total penjualan:
+                <strong id="penjualan-hari-ini">-</strong>
+            </p>
+
+            <p>
+                Keuntungan kotor:
+                <strong id="keuntungan-kotor-hari-ini">-</strong>
+            </p>
+
+            <p>
+                Pengeluaran operasional:
+                <strong id="pengeluaran-hari-ini">-</strong>
+            </p>
+
+            <p>
+                Keuntungan bersih:
+                <strong id="keuntungan-bersih-hari-ini">-</strong>
+            </p>
+        </section>
+
+        <section>
+            <h2>Ringkasan Bulan Ini</h2>
+
+            <p>
+                Pembelian barang dagangan:
+                <strong id="pembelian-bulan-ini">-</strong>
+            </p>
+
+            <p>
+                Total penjualan:
+                <strong id="penjualan-bulan-ini">-</strong>
+            </p>
+
+            <p>
+                Keuntungan kotor:
+                <strong id="keuntungan-kotor-bulan-ini">-</strong>
+            </p>
+
+            <p>
+                Pengeluaran operasional:
+                <strong id="pengeluaran-bulan-ini">-</strong>
+            </p>
+
+            <p>
+                Keuntungan bersih:
+                <strong id="keuntungan-bersih-bulan-ini">-</strong>
+            </p>
+        </section>
+
+        <button type="button" id="muat-ulang">
+            Muat Ulang Dashboard
+        </button>
+
+        <p>
+            Keuntungan bersih di halaman ini berarti keuntungan kotor
+            dikurangi pengeluaran operasional yang sudah dicatat.
+            Hasil belum mencakup biaya lain yang belum dimasukkan ke sistem.
+        </p>
+    </main>
+</body>
+</html>

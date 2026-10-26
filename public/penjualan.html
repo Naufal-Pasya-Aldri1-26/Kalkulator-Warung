@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Penjualan - WarungDB</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="penjualan.js" defer></script>
+    <script src="navigation.js" defer></script>
+</head>
+<body>
+    <main class="container">
+        <h1>Penjualan / Kasir</h1>
+        <p>Pilih barang yang dijual dan catat transaksi penjualan.</p>
+
+        <nav id="menu-utama" aria-label="Navigasi utama"></nav>
+
+        <section>
+            <h2>Tambah Barang</h2>
+
+            <form id="form-item">
+                <div class="form-group">
+                    <label for="barang-select">Barang</label>
+                    <select id="barang-select" required>
+                        <option value="">Memuat barang...</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="jumlah">Jumlah Terjual</label>
+                    <input
+                        type="number"
+                        id="jumlah"
+                        min="1"
+                        step="1"
+                        value="1"
+                        required
+                    >
+                </div>
+
+                <button type="submit">Tambahkan ke Keranjang</button>
+            </form>
+        </section>
+
+        <section>
+            <h2>Keranjang Penjualan</h2>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>Barang</th>
+                        <th>Stok Tersedia</th>
+                        <th>Jumlah</th>
+                        <th>Harga Jual</th>
+                        <th>Subtotal</th>
+                        <th>Aksi</th>
+                    </tr>
+                </thead>
+                <tbody id="daftar-penjualan">
+                    <tr>
+                        <td colspan="6">Keranjang masih kosong.</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <h3>
+                Total Penjualan:
+                <span id="total-penjualan">Rp0</span>
+            </h3>
+
+            <form id="form-penjualan">
+                <div class="form-group">
+                    <label for="catatan">Catatan (opsional)</label>
+                    <input
+                        type="text"
+                        id="catatan"
+                        maxlength="255"
+                        placeholder="Contoh: Penjualan langsung"
+                    >
+                </div>
+
+                <button type="submit" id="simpan-penjualan">
+                    Simpan Transaksi Penjualan
+                </button>
+            </form>
+
+            <p id="pesan" role="status" aria-live="polite"></p>
+        </section>
+    </main>
+</body>
+</html>

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Riwayat Transaksi - WarungDB</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="riwayat.js" defer></script>
+    <script src="navigation.js" defer></script>
+</head>
+<body>
+    <main class="container">
+        <h1>Riwayat Transaksi</h1>
+        <p>Daftar transaksi pembelian dan penjualan yang sudah dicatat.</p>
+        <nav id="menu-utama" aria-label="Navigasi utama"></nav>
+
+        <section>
+            <h2>Daftar Transaksi</h2>
+            <button id="muat-ulang" type="button">Muat Ulang Riwayat</button>
+            <p id="pesan" role="status" aria-live="polite">Memuat riwayat...</p>
+            <div style="overflow-x: auto;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Tanggal</th>
+                            <th>Jenis</th>
+                            <th>Barang</th>
+                            <th>Jumlah</th>
+                            <th>Harga Satuan</th>
+                            <th>Subtotal</th>
+                            <th>Keuntungan Kotor</th>
+                            <th>Total Transaksi</th>
+                            <th>Catatan</th>
+                        </tr>
+                    </thead>
+                    <tbody id="daftar-riwayat">
+                        <tr><td colspan="10">Memuat riwayat...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+</body>
+</html>
