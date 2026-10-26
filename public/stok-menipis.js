@@ -28,16 +28,31 @@
                 totalModal += modal;
                 if (Number(item.stok) <= 0) habis++;
                 const tr = document.createElement("tr");
+                const stokHabis = Number(item.stok) <= 0;
+                tr.classList.add(stokHabis ? "row-out-of-stock" : "row-low-stock");
                 const values = [
                     item.nama_barang,
                     item.stok,
-                    item.stok_minimum,
-                    Number(item.stok) <= 0 ? "Habis" : "Stok rendah",
+                    item.stok_minimum
+                ];
+                for (const value of values) {
+                    const td = document.createElement("td");
+                    td.textContent = String(value ?? "—");
+                    tr.appendChild(td);
+                }
+
+                const statusCell = document.createElement("td");
+                const statusBadge = document.createElement("span");
+                statusBadge.className = `status-pill ${stokHabis ? "status-out" : "status-low"}`;
+                statusBadge.textContent = stokHabis ? "Habis" : "Stok rendah";
+                statusCell.appendChild(statusBadge);
+                tr.appendChild(statusCell);
+
+                for (const value of [
                     rekomendasi,
                     rupiah(item.harga_beli),
                     rupiah(modal)
-                ];
-                for (const value of values) {
+                ]) {
                     const td = document.createElement("td");
                     td.textContent = String(value ?? "—");
                     tr.appendChild(td);

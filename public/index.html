@@ -3,28 +3,34 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>WarungDB - Manajemen Barang</title>
+    <title>Data Barang - WarungDB</title>
     <link rel="stylesheet" href="style.css">
     <script src="navigation.js" defer></script>
 </head>
 <body>
 <main>
-    <h1>WarungDB</h1>
-    <p class="muted">Kelola stok, modal, dan potensi laba warung.</p>
+    <h1>Data Barang</h1>
+    <p class="muted">Kelola persediaan, harga beli, dan nilai modal barang warung.</p>
     <nav id="menu-utama" aria-label="Navigasi utama"></nav>
 
-    <section class="summary">
+    <section class="summary" aria-label="Ringkasan persediaan">
         <div class="card">
-            Total jenis barang
-            <strong id="totalItems">0</strong>
+            <span class="stat-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8.5 4.7v8.6L12 21l-8.5-4.7V7.7L12 3Z"/><path d="m3.8 7.8 8.2 4.6 8.2-4.6M12 12.4V21"/></svg>
+            </span>
+            <span class="stat-copy"><span class="stat-label">Total jenis barang</span><strong id="totalItems">0</strong></span>
         </div>
         <div class="card">
-            Total modal stok
-            <strong id="totalCapital">Rp0</strong>
+            <span class="stat-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 9h18M16 14h2M6 5V3h12v2"/></svg>
+            </span>
+            <span class="stat-copy"><span class="stat-label">Total modal stok</span><strong id="totalCapital">Rp0</strong></span>
         </div>
         <div class="card">
-            Potensi laba seluruh stok
-            <strong id="potentialProfit">Rp0</strong>
+            <span class="stat-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17 9 11l4 4 8-9"/><path d="M15 6h6v6"/></svg>
+            </span>
+            <span class="stat-copy"><span class="stat-label">Potensi laba seluruh stok</span><strong id="potentialProfit">Rp0</strong></span>
         </div>
     </section>
 
@@ -171,21 +177,29 @@
 
         for (const p of products) {
             const tr = document.createElement("tr");
+            const batasStok = Number(p.stok_minimum ?? 5);
+            const stokRendah = Number(p.stok) <= batasStok;
+            if (stokRendah) tr.classList.add("row-low-stock");
 
             for (const value of [
                 p.nama_barang,
                 rupiah(p.harga_beli),
                 rupiah(p.harga_jual),
                 p.stok,
-                p.stok_minimum ?? 5,
-                Number(p.stok) <= Number(p.stok_minimum ?? 5)
-                    ? "Stok rendah"
-                    : "Aman"
+                batasStok
             ]) {
                 const td = document.createElement("td");
                 td.textContent = value;
                 tr.appendChild(td);
             }
+
+            const statusCell = document.createElement("td");
+            statusCell.className = "status-cell";
+            const status = document.createElement("span");
+            status.className = `status-pill ${stokRendah ? "status-low" : "status-ok"}`;
+            status.textContent = stokRendah ? "Stok rendah" : "Aman";
+            statusCell.appendChild(status);
+            tr.appendChild(statusCell);
 
             const actionCell = document.createElement("td");
             const actions = document.createElement("div");

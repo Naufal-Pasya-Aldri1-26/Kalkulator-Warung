@@ -230,7 +230,7 @@ async function startServer() {
                     error: "Gagal mengambil data transaksi."
                 });
             }
-            });
+        });
         app.get("/pengeluaran", async (req, res) => {
             try {
                 const [rows] = await db.query(`
@@ -251,7 +251,7 @@ async function startServer() {
                     error: "Gagal mengambil data pengeluaran."
                 });
             }
-        });    
+        });
         app.post("/pembelian", async (req, res) => {
             console.log("ENDPOINT PEMBELIAN TERPANGGIL");
 
@@ -832,190 +832,191 @@ async function startServer() {
             }
         });
         app.get("/dashboard", async (req, res) => {
-                    try {
-                        // Ringkasan persediaan saat ini.
-                        const [barangRows] = await db.query(`
-                            SELECT
-                                COUNT(*) AS jumlah_jenis_barang,
-                                COALESCE(SUM(stok), 0) AS total_unit_stok,
-                                COALESCE(
-                                    SUM(stok * harga_beli),
-                                    0
-                                ) AS nilai_modal_persediaan,
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN stok <= stok_minimum THEN 1
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS jumlah_barang_stok_rendah
-                            FROM barang
-                        `);
+            try {
+                // Ringkasan persediaan saat ini.
+                const [barangRows] = await db.query(`
+                    SELECT
+                        COUNT(*) AS jumlah_jenis_barang,
+                        COALESCE(SUM(stok), 0) AS total_unit_stok,
+                        COALESCE(
+                            SUM(stok * harga_beli),
+                            0
+                        ) AS nilai_modal_persediaan,
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN stok <= stok_minimum THEN 1
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS jumlah_barang_stok_rendah
+                    FROM barang
+                `);
 
-                        // Total transaksi pembelian dan penjualan.
-                        // Tanggal mengikuti tanggal pada server database.
-                        const [transaksiRows] = await db.query(`
-                            SELECT
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN jenis_transaksi = 'PEMBELIAN'
-                                            AND DATE(tanggal_transaksi) = CURDATE()
-                                            THEN total
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS pembelian_hari_ini,
+                // Total transaksi pembelian dan penjualan.
+                // Tanggal mengikuti tanggal pada server database.
+                const [transaksiRows] = await db.query(`
+                    SELECT
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN jenis_transaksi = 'PEMBELIAN'
+                                    AND DATE(tanggal_transaksi) = CURDATE()
+                                    THEN total
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS pembelian_hari_ini,
 
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN jenis_transaksi = 'PENJUALAN'
-                                            AND DATE(tanggal_transaksi) = CURDATE()
-                                            THEN total
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS penjualan_hari_ini,
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN jenis_transaksi = 'PENJUALAN'
+                                    AND DATE(tanggal_transaksi) = CURDATE()
+                                    THEN total
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS penjualan_hari_ini,
 
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN jenis_transaksi = 'PEMBELIAN'
-                                            AND YEAR(tanggal_transaksi) = YEAR(CURDATE())
-                                            AND MONTH(tanggal_transaksi) = MONTH(CURDATE())
-                                            THEN total
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS pembelian_bulan_ini,
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN jenis_transaksi = 'PEMBELIAN'
+                                    AND YEAR(tanggal_transaksi) = YEAR(CURDATE())
+                                    AND MONTH(tanggal_transaksi) = MONTH(CURDATE())
+                                    THEN total
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS pembelian_bulan_ini,
 
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN jenis_transaksi = 'PENJUALAN'
-                                            AND YEAR(tanggal_transaksi) = YEAR(CURDATE())
-                                            AND MONTH(tanggal_transaksi) = MONTH(CURDATE())
-                                            THEN total
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS penjualan_bulan_ini
-                            FROM transaksi
-                        `);
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN jenis_transaksi = 'PENJUALAN'
+                                    AND YEAR(tanggal_transaksi) = YEAR(CURDATE())
+                                    AND MONTH(tanggal_transaksi) = MONTH(CURDATE())
+                                    THEN total
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS penjualan_bulan_ini
+                    FROM transaksi
+                `);
 
-                        // Keuntungan kotor dihitung dari detail penjualan.
-                        const [keuntunganRows] = await db.query(`
-                            SELECT
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN DATE(t.tanggal_transaksi) = CURDATE()
-                                            THEN (dt.harga_satuan - dt.modal_satuan)
-                                                * dt.jumlah
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS keuntungan_kotor_hari_ini,
+                // Keuntungan kotor dihitung dari detail penjualan.
+                const [keuntunganRows] = await db.query(`
+                    SELECT
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN DATE(t.tanggal_transaksi) = CURDATE()
+                                    THEN (dt.harga_satuan - dt.modal_satuan)
+                                        * dt.jumlah
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS keuntungan_kotor_hari_ini,
 
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN YEAR(t.tanggal_transaksi) = YEAR(CURDATE())
-                                            AND MONTH(t.tanggal_transaksi) = MONTH(CURDATE())
-                                            THEN (dt.harga_satuan - dt.modal_satuan)
-                                                * dt.jumlah
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS keuntungan_kotor_bulan_ini
-                            FROM transaksi AS t
-                            INNER JOIN detail_transaksi AS dt
-                                ON dt.id_transaksi = t.id_transaksi
-                            WHERE t.jenis_transaksi = 'PENJUALAN'
-                        `);
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN YEAR(t.tanggal_transaksi) = YEAR(CURDATE())
+                                    AND MONTH(t.tanggal_transaksi) = MONTH(CURDATE())
+                                    THEN (dt.harga_satuan - dt.modal_satuan)
+                                        * dt.jumlah
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS keuntungan_kotor_bulan_ini
+                    FROM transaksi AS t
+                    INNER JOIN detail_transaksi AS dt
+                        ON dt.id_transaksi = t.id_transaksi
+                    WHERE t.jenis_transaksi = 'PENJUALAN'
+                `);
 
-                        // Pengeluaran operasional, tidak termasuk pembelian barang dagangan.
-                        const [pengeluaranRows] = await db.query(`
-                            SELECT
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN DATE(tanggal_pengeluaran) = CURDATE()
-                                            THEN jumlah
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS pengeluaran_hari_ini,
+                // Pengeluaran operasional, tidak termasuk pembelian barang dagangan.
+                const [pengeluaranRows] = await db.query(`
+                    SELECT
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN DATE(tanggal_pengeluaran) = CURDATE()
+                                    THEN jumlah
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS pengeluaran_hari_ini,
 
-                                COALESCE(
-                                    SUM(
-                                        CASE
-                                            WHEN YEAR(tanggal_pengeluaran) = YEAR(CURDATE())
-                                            AND MONTH(tanggal_pengeluaran) = MONTH(CURDATE())
-                                            THEN jumlah
-                                            ELSE 0
-                                        END
-                                    ),
-                                    0
-                                ) AS pengeluaran_bulan_ini
-                            FROM pengeluaran
-                        `);
+                        COALESCE(
+                            SUM(
+                                CASE
+                                    WHEN YEAR(tanggal_pengeluaran) = YEAR(CURDATE())
+                                    AND MONTH(tanggal_pengeluaran) = MONTH(CURDATE())
+                                    THEN jumlah
+                                    ELSE 0
+                                END
+                            ),
+                            0
+                        ) AS pengeluaran_bulan_ini
+                    FROM pengeluaran
+                `);
 
-                        const barang = barangRows[0];
-                        const transaksi = transaksiRows[0];
-                        const keuntungan = keuntunganRows[0];
-                        const pengeluaran = pengeluaranRows[0];
+                const barang = barangRows[0];
+                const transaksi = transaksiRows[0];
+                const keuntungan = keuntunganRows[0];
+                const pengeluaran = pengeluaranRows[0];
 
-                        const keuntunganBersihHariIni =
-                            Number(keuntungan.keuntungan_kotor_hari_ini) -
-                            Number(pengeluaran.pengeluaran_hari_ini);
+                const keuntunganBersihHariIni =
+                    Number(keuntungan.keuntungan_kotor_hari_ini) -
+                    Number(pengeluaran.pengeluaran_hari_ini);
 
-                        const keuntunganBersihBulanIni =
-                            Number(keuntungan.keuntungan_kotor_bulan_ini) -
-                            Number(pengeluaran.pengeluaran_bulan_ini);
+                const keuntunganBersihBulanIni =
+                    Number(keuntungan.keuntungan_kotor_bulan_ini) -
+                    Number(pengeluaran.pengeluaran_bulan_ini);
 
-                        return res.json({
-                            persediaan: barang,
-                            transaksi,
-                            keuntungan: {
-                                ...keuntungan,
-                                keuntungan_bersih_hari_ini: keuntunganBersihHariIni,
-                                keuntungan_bersih_bulan_ini: keuntunganBersihBulanIni
-                            },
-                            pengeluaran
-                        });
-                    } catch (error) {
-                        console.error("Gagal mengambil data dashboard:", error);
-
-                        return res.status(500).json({
-                            error: "Gagal mengambil data dashboard."
-                        });
-                    }
+                return res.json({
+                    persediaan: barang,
+                    transaksi,
+                    keuntungan: {
+                        ...keuntungan,
+                        keuntungan_bersih_hari_ini: keuntunganBersihHariIni,
+                        keuntungan_bersih_bulan_ini: keuntunganBersihBulanIni
+                    },
+                    pengeluaran
                 });
+            } catch (error) {
+                console.error("Gagal mengambil data dashboard:", error);
 
-                app.use((req, res) => {
-                    app.use((req, res) => {
-                    console.log("404 TERTANGKAP:", req.method, req.path);
-                    const apiPrefixes = [
-                        "/barang",
-                        "/transaksi",
-                        "/riwayat-transaksi",
-                        "/pembelian",
-                        "/penjualan",
-                        "/stok-menipis",
-                        "/pengeluaran",
-                        "/dashboard"
-                    ];
+                return res.status(500).json({
+                    error: "Gagal mengambil data dashboard."
+                });
+            }
+        });
+
+        // Handler 404 (harus paling akhir, setelah semua route)
+        app.use((req, res) => {
+            console.log("404 TERTANGKAP:", req.method, req.path);
+
+            const apiPrefixes = [
+                "/barang",
+                "/transaksi",
+                "/riwayat-transaksi",
+                "/pembelian",
+                "/penjualan",
+                "/stok-menipis",
+                "/pengeluaran",
+                "/dashboard"
+            ];
 
             if (
                 apiPrefixes.some(
@@ -1031,6 +1032,7 @@ async function startServer() {
 
             return res.status(404).send("Halaman tidak ditemukan.");
         });
+
         app.listen(PORT, "0.0.0.0", () => {
             console.log(`WarungDB berjalan di port ${PORT}`);
         });
