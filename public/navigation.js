@@ -70,4 +70,34 @@
     footer.className = "sidebar-footer";
     footer.innerHTML = '<span class="sidebar-footer-mark" aria-hidden="true">✓</span><span><strong>Warung lebih tertata</strong><small>Stok · transaksi · biaya</small></span>';
     nav.appendChild(footer);
+
+    const logoutButton = document.createElement("button");
+    logoutButton.type = "button";
+    logoutButton.className = "sidebar-logout";
+    logoutButton.innerHTML = `
+        <span class="nav-icon" aria-hidden="true">
+            ${icon('<path d="M10 17l5-5-5-5M15 12H3"/><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/>')}
+        </span>
+        <span class="nav-text">Keluar</span>`;
+
+    logoutButton.addEventListener("click", async () => {
+        if (logoutButton.disabled) return;
+        logoutButton.disabled = true;
+        logoutButton.querySelector(".nav-text").textContent = "Keluar...";
+
+        try {
+            const response = await fetch("/auth/logout", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { Accept: "application/json" }
+            });
+            if (!response.ok) throw new Error("Logout gagal.");
+            window.location.replace("/login.html");
+        } catch {
+            logoutButton.disabled = false;
+            logoutButton.querySelector(".nav-text").textContent = "Coba keluar lagi";
+        }
+    });
+
+    nav.appendChild(logoutButton);
 })();

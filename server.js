@@ -2,6 +2,7 @@ const fs = require("fs");
 require("dotenv").config();
 const express = require("express");
 const mysql = require("mysql2/promise");
+const { createAuth } = require("./auth");
 const path = require("path");
 
 const app = express();
@@ -20,6 +21,20 @@ const db = mysql.createPool({
 });
 
 app.use(express.json());
+app.use(express.json());
+
+const auth = createAuth({
+    adminUsername: process.env.ADMIN_USERNAME,
+    adminPasswordHash: process.env.ADMIN_PASSWORD_HASH,
+    sessionSecret: process.env.SESSION_SECRET,
+    secureCookies: process.env.NODE_ENV === "production"
+});
+
+app.post("/auth/login", auth.login);
+app.post("/auth/logout", auth.logout);
+app.get("/auth/session", auth.session);
+
+app.use(auth.requireAuthentication);
 app.use(express.static(path.join(__dirname, "public")));
 
 function validProduct(product) {

@@ -78,7 +78,55 @@
 
     <section class="panel">
         <h2>Daftar Barang</h2>
-        <div class="table-wrap">
+
+        <div class="inventory-toolbar" aria-label="Pencarian dan pengaturan daftar barang">
+            <div class="inventory-field inventory-search">
+                <label for="searchProducts">Cari nama barang</label>
+                <input
+                    id="searchProducts"
+                    type="search"
+                    placeholder="Contoh: beras, minyak, mi instan"
+                    autocomplete="off"
+                    aria-label="Cari barang berdasarkan nama"
+                >
+            </div>
+
+            <div class="inventory-field">
+                <label for="stockFilter">Filter kondisi stok</label>
+                <select id="stockFilter">
+                    <option value="all">Semua kondisi</option>
+                    <option value="safe">Stok aman</option>
+                    <option value="low">Stok rendah</option>
+                    <option value="out">Stok habis</option>
+                </select>
+            </div>
+
+            <div class="inventory-field">
+                <label for="sortProducts">Urutkan daftar</label>
+                <select id="sortProducts">
+                    <option value="newest">Terbaru ditambahkan</option>
+                    <option value="name-asc">Nama barang (A–Z)</option>
+                    <option value="name-desc">Nama barang (Z–A)</option>
+                    <option value="buy-asc">Harga beli (terendah)</option>
+                    <option value="buy-desc">Harga beli (tertinggi)</option>
+                    <option value="sell-asc">Harga jual (terendah)</option>
+                    <option value="sell-desc">Harga jual (tertinggi)</option>
+                    <option value="stock-asc">Jumlah stok (tersedikit)</option>
+                    <option value="stock-desc">Jumlah stok (terbanyak)</option>
+                </select>
+            </div>
+
+            <button id="resetInventoryFilters" class="secondary" type="button">
+                Reset
+            </button>
+        </div>
+
+        <p id="productResultCount" class="inventory-result-count" aria-live="polite">
+            Memuat daftar barang...
+        </p>
+        <p class="table-scroll-hint">Pada layar kecil, daftar barang ditampilkan sebagai kartu agar lebih mudah dibaca.</p>
+
+        <div class="table-wrap product-table-wrap">
             <table>
                 <thead>
                     <tr>
@@ -109,6 +157,11 @@
     const message = document.getElementById("message");
     const saveButton = document.getElementById("saveButton");
     const cancelButton = document.getElementById("cancelButton");
+    const searchProducts = document.getElementById("searchProducts");
+    const stockFilter = document.getElementById("stockFilter");
+    const sortProducts = document.getElementById("sortProducts");
+    const resetInventoryFilters = document.getElementById("resetInventoryFilters");
+    const productResultCount = document.getElementById("productResultCount");
 
     let editingId = null;
     let products = [];
@@ -148,7 +201,58 @@
         }
     }
 
+    function stockState(product) {
+        const quantity = Number(product.stok);
+        const minimum = Number(product.stok_minimum ?? 5);
+
+        if (quantity <= 0) return "out";
+        if (quantity <= minimum) return "low";
+        return "safe";
+    }
+
+    function getVisibleProducts() {
+        const query = searchProducts.value.trim().toLocaleLowerCase("id-ID");
+        const selectedStock = stockFilter.value;
+        const sortMode = sortProducts.value;
+
+        const visible = products.filter(product => {
+            const name = String(product.nama_barang ?? "").toLocaleLowerCase("id-ID");
+            const matchesName = name.includes(query);
+            const state = stockState(product);
+            const matchesStock = selectedStock === "all" || state === selectedStock;
+            return matchesName && matchesStock;
+        });
+
+        const numericValue = (product, field) => Number(product[field]) || 0;
+        const direction = sortMode.endsWith("desc") ? -1 : 1;
+
+        visible.sort((a, b) => {
+            switch (sortMode) {
+                case "name-asc":
+                case "name-desc":
+                    return direction * String(a.nama_barang ?? "").localeCompare(
+                        String(b.nama_barang ?? ""), "id", { sensitivity: "base" }
+                    );
+                case "buy-asc":
+                case "buy-desc":
+                    return direction * (numericValue(a, "harga_beli") - numericValue(b, "harga_beli"));
+                case "sell-asc":
+                case "sell-desc":
+                    return direction * (numericValue(a, "harga_jual") - numericValue(b, "harga_jual"));
+                case "stock-asc":
+                case "stock-desc":
+                    return direction * (numericValue(a, "stok") - numericValue(b, "stok"));
+                case "newest":
+                default:
+                    return Number(b.id_barang) - Number(a.id_barang);
+            }
+        });
+
+        return visible;
+    }
+
     function renderProducts() {
+        // Ringkasan tetap menghitung seluruh barang, bukan hanya hasil filter.
         document.getElementById("totalItems").textContent = products.length;
 
         const capital = products.reduce(
@@ -163,6 +267,10 @@
         document.getElementById("totalCapital").textContent = rupiah(capital);
         document.getElementById("potentialProfit").textContent = rupiah(profit);
 
+        const visibleProducts = getVisibleProducts();
+        productResultCount.textContent =
+            `Menampilkan ${visibleProducts.length} dari ${products.length} barang`;
+
         rows.replaceChildren();
 
         if (products.length === 0) {
@@ -175,33 +283,56 @@
             return;
         }
 
-        for (const p of products) {
+        if (visibleProducts.length === 0) {
             const tr = document.createElement("tr");
-            const batasStok = Number(p.stok_minimum ?? 5);
-            const stokRendah = Number(p.stok) <= batasStok;
-            if (stokRendah) tr.classList.add("row-low-stock");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.textContent = "Tidak ada barang yang cocok. Ubah pencarian atau filter, atau tekan Reset.";
+            tr.appendChild(td);
+            rows.appendChild(tr);
+            return;
+        }
 
-            for (const value of [
-                p.nama_barang,
-                rupiah(p.harga_beli),
-                rupiah(p.harga_jual),
-                p.stok,
-                batasStok
+        for (const p of visibleProducts) {
+            const tr = document.createElement("tr");
+            const state = stockState(p);
+            if (state === "out") tr.classList.add("row-out-of-stock");
+            else if (state === "low") tr.classList.add("row-low-stock");
+
+            for (const [label, value] of [
+                ["Nama barang", p.nama_barang],
+                ["Harga beli", rupiah(p.harga_beli)],
+                ["Harga jual", rupiah(p.harga_jual)],
+                ["Stok saat ini", p.stok],
+                ["Stok minimum", p.stok_minimum ?? 5]
             ]) {
                 const td = document.createElement("td");
+                td.dataset.label = label;
                 td.textContent = value;
                 tr.appendChild(td);
             }
 
             const statusCell = document.createElement("td");
+            statusCell.dataset.label = "Status stok";
             statusCell.className = "status-cell";
             const status = document.createElement("span");
-            status.className = `status-pill ${stokRendah ? "status-low" : "status-ok"}`;
-            status.textContent = stokRendah ? "Stok rendah" : "Aman";
+            const statusText = {
+                out: "Habis",
+                low: "Stok rendah",
+                safe: "Aman"
+            };
+            const statusClass = {
+                out: "status-out",
+                low: "status-low",
+                safe: "status-ok"
+            };
+            status.className = `status-pill ${statusClass[state]}`;
+            status.textContent = statusText[state];
             statusCell.appendChild(status);
             tr.appendChild(statusCell);
 
             const actionCell = document.createElement("td");
+            actionCell.dataset.label = "Aksi";
             const actions = document.createElement("div");
             actions.className = "actions";
 
@@ -309,6 +440,17 @@
             message.textContent = error.message;
         }
     }
+
+    searchProducts.addEventListener("input", renderProducts);
+    stockFilter.addEventListener("change", renderProducts);
+    sortProducts.addEventListener("change", renderProducts);
+    resetInventoryFilters.addEventListener("click", () => {
+        searchProducts.value = "";
+        stockFilter.value = "all";
+        sortProducts.value = "newest";
+        renderProducts();
+        searchProducts.focus();
+    });
 
     loadProducts();
 </script>

@@ -1,0 +1,26 @@
+Blok berikut menggantikan app.use(express.static(...)) yang saat ini berada
+tepat setelah app.use(express.json()) di bagian awal server.js.
+
+Pastikan baris require ini sudah ada di bagian atas server.js:
+const { createAuth } = require("./auth");
+
+Lalu gunakan blok ini:
+
+app.use(express.json());
+
+const auth = createAuth({
+    adminUsername: process.env.ADMIN_USERNAME,
+    adminPasswordHash: process.env.ADMIN_PASSWORD_HASH,
+    sessionSecret: process.env.SESSION_SECRET,
+    secureCookies: process.env.NODE_ENV === "production"
+});
+
+app.post("/auth/login", auth.login);
+app.post("/auth/logout", auth.logout);
+app.get("/auth/session", auth.session);
+
+app.use(auth.requireAuthentication);
+app.use(express.static(path.join(__dirname, "public")));
+
+PENTING: blok ini harus muncul sebelum semua app.get/app.post untuk API bisnis.
+Jangan biarkan app.use(express.static(...)) lama berada sebelum autentikasi.

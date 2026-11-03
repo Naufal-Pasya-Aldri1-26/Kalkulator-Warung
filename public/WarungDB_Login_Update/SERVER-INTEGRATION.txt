@@ -1,0 +1,92 @@
+WARUNGDB LOGIN — PETUNJUK INTEGRASI SERVER.JS
+
+PENTING
+- Buat backup server.js sebelum mengedit.
+- Jangan mengganti seluruh server.js dengan file contoh dari internet.
+- Paket ini tidak mengubah tabel bisnis atau database Aiven.
+- Pastikan .env masuk .gitignore.
+
+1. Salin file berikut ke proyek:
+   auth.js                         -> folder utama proyek (sejajar server.js)
+   public/login.html              -> public/login.html
+   public/login.css               -> public/login.css
+   public/login.js                -> public/login.js
+   scripts/setup-auth.js          -> scripts/setup-auth.js
+
+2. Siapkan kredensial administrator:
+   Jalankan dari folder utama proyek:
+       node scripts/setup-auth.js
+   Masukkan username dan password (password minimal 12 karakter).
+   Skrip menampilkan ADMIN_USERNAME, ADMIN_PASSWORD_HASH, dan SESSION_SECRET.
+   Salin ketiganya ke .env lokal. Jangan kirimkan nilainya kepada siapa pun dan jangan commit .env.
+
+3. Tambahkan environment variables yang sama pada hosting:
+   ADMIN_USERNAME=...       (username yang kamu pilih)
+   ADMIN_PASSWORD_HASH=...  (hash yang dihasilkan skrip)
+   SESSION_SECRET=...       (secret acak yang dihasilkan skrip)
+   NODE_ENV=production
+   Jangan menambahkan tanda kutip yang tidak diperlukan. Jangan memasukkan password asli ke GitHub.
+
+4. Edit server.js secara TERBATAS.
+
+   A. Di bagian atas, bersama require lainnya, tambahkan:
+       const { createAuth } = require("./auth");
+
+   B. Cari dua baris middleware awal yang sebelumnya berbentuk:
+       app.use(express.json());
+       app.use(express.static(path.join(__dirname, "public")));
+
+      Ganti blok itu dengan:
+
+       app.use(express.json());
+
+       const auth = createAuth({
+           adminUsername: process.env.ADMIN_USERNAME,
+           adminPasswordHash: process.env.ADMIN_PASSWORD_HASH,
+           sessionSecret: process.env.SESSION_SECRET,
+           secureCookies: process.env.NODE_ENV === "production"
+       });
+
+       app.post("/auth/login", auth.login);
+       app.post("/auth/logout", auth.logout);
+       app.get("/auth/session", auth.session);
+
+       // Semua halaman dan endpoint aplikasi dilindungi setelah titik ini.
+       app.use(auth.requireAuthentication);
+       app.use(express.static(path.join(__dirname, "public")));
+
+   C. Pastikan tidak ada app.use(express.static(...)) LAMA yang tertinggal di atas
+      atau di bawah blok ini. Middleware autentikasi harus terdaftar sebelum
+      static middleware dan sebelum semua route bisnis (/barang, /pembelian,
+      /penjualan, /dashboard, dan seterusnya).
+
+   D. Jangan menghapus atau menulis ulang route bisnis yang sudah ada.
+
+5. Jalankan pengujian lokal:
+       npm start
+   Buka http://localhost:3000/login.html
+   Login dengan username/password yang dibuat pada langkah 2.
+   Setelah masuk, halaman utama harus terbuka.
+
+6. Uji perlindungan:
+   - Buka jendela incognito dan akses http://localhost:3000/ : harus diarahkan ke login.
+   - Di incognito, akses http://localhost:3000/barang : harus menerima HTTP 401 JSON.
+   - Login: Data Barang dan halaman lainnya kembali dapat diakses.
+   - Logout (setelah tombol logout ditambahkan pada navigasi): sesi harus berakhir.
+
+7. Setelah uji lokal berhasil, baru commit dan deploy.
+
+CATATAN DESAIN
+Login page menggunakan CSS tersendiri agar tidak mengubah style.css aplikasi.
+Login hanya memiliki username dan password. Tidak ada pendaftaran publik atau
+lupa password pada tahap awal. Session berlaku 12 jam, cookie HttpOnly dan
+SameSite=Strict; cookie Secure aktif saat NODE_ENV=production. Registry sesi
+tersimpan di memori server, sehingga restart server mengharuskan login ulang.
+
+8. Pasang tombol logout pada navigasi:
+   - Salin public/navigation.js dari paket ini untuk menggantikan navigation.js
+     yang sekarang. Paket tersebut mempertahankan tautan menu yang ada dan
+     menambahkan tombol Keluar.
+   - Tambahkan isi file NAVIGATION-STYLE.txt ke BAGIAN PALING BAWAH public/style.css.
+   - Jangan menambahkan tombol logout manual di setiap halaman; navigation.js
+     yang sama akan menampilkannya pada semua halaman yang memiliki #menu-utama.
