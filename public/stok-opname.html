@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Stok Opname - WarungDB</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="stok-opname.css">
+    <script src="navigation.js" defer></script>
+    <script src="stok-opname.js" defer></script>
+</head>
+<body>
+<main class="container">
+    <h1>Stok Opname</h1>
+    <p class="stock-intro">Catat hasil penghitungan stok fisik, bandingkan dengan stok sistem, lalu sesuaikan stok jika terdapat selisih.</p>
+    <nav id="menu-utama" aria-label="Navigasi utama"></nav>
+
+    <section class="stock-panel">
+        <h2>Penghitungan Fisik</h2>
+        <p class="stock-help">Isi kolom stok fisik hanya untuk barang yang sudah dihitung. Kolom kosong tidak akan mengubah stok.</p>
+        <form id="stocktake-form">
+            <div class="stock-note-field">
+                <label for="stocktake-note">Keterangan (opsional)</label>
+                <input id="stocktake-note" type="text" maxlength="255" placeholder="Contoh: Penghitungan stok 13 November">
+            </div>
+            <div class="stock-table-wrap">
+                <table>
+                    <thead>
+                        <tr><th>Nama barang</th><th>Stok sistem</th><th>Stok fisik</th><th>Selisih</th></tr>
+                    </thead>
+                    <tbody id="stocktake-rows"><tr><td colspan="4">Memuat barang...</td></tr></tbody>
+                </table>
+            </div>
+            <div class="stock-actions">
+                <button id="reload-stock" type="button" class="secondary">Muat ulang barang</button>
+                <button id="submit-stocktake" type="submit" disabled>Simpan Stok Opname</button>
+            </div>
+        </form>
+        <p id="stocktake-message" role="status" aria-live="polite">Memuat data barang...</p>
+    </section>
+
+    <section class="stock-warning">
+        <strong>Perhatian</strong>
+        <p>Setelah disimpan, stok sistem akan disamakan dengan angka stok fisik yang kamu masukkan. Setiap hasil hitung yang dikirim akan tercatat di riwayat stok, termasuk barang yang tidak memiliki selisih.</p>
+    </section>
+</main>
+</body>
+</html>

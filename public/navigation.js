@@ -24,7 +24,11 @@
         { label: "Penjualan / Kasir", href: "penjualan.html", icon: icons.cashier },
         { label: "Riwayat Transaksi", href: "riwayat.html", icon: icons.history },
         { label: "Perlu Restok", href: "stok-menipis.html", icon: icons.alert },
-        { label: "Pengeluaran", href: "pengeluaran.html", icon: icons.wallet }
+        { label: "Pengeluaran", href: "pengeluaran.html", icon: icons.wallet },
+        { label: "Laporan Keuangan", href: "laporan-keuangan.html", icon: icons.wallet },
+        { label: "Stok Opname", href: "stok-opname.html", icon: icons.wallet },
+        { label: "Riwayat Stok", href: "riwayat-stok.html", icon: icons.history },
+        { label: "Backup Data", href: "backup.html", icon: icons.history }
     ];
 
     const current = location.pathname.split("/").pop() || "index.html";
