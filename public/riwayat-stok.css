@@ -1,12 +1,3 @@
-.stock-history-intro, .stock-history-note { color: var(--muted, #64748b); }
-.stock-history-filter { display: grid; grid-template-columns: minmax(170px, 1fr) minmax(170px, 1fr) auto auto; gap: 12px; align-items: end; }
-.stock-history-filter label { display: block; margin-bottom: 6px; font-weight: 650; }
-.stock-history-filter input { width: 100%; }
-.stock-history-filter button { min-height: 42px; white-space: nowrap; }
-.stock-history-filter .secondary { background: #edf1f5; color: #263445; }
-.stock-history-table-wrap { overflow-x: auto; }
-.stock-history-table-wrap table { width: 100%; min-width: 850px; }
-.stock-history-note { font-size: 12px; line-height: 1.6; margin-top: 12px; }
-.stock-positive { color: #177245; font-weight: 700; }
-.stock-negative { color: #b42332; font-weight: 700; }
-@media (max-width: 700px) { .stock-history-filter { grid-template-columns: 1fr; } .stock-history-filter button { width: 100%; } }
+/* Riwayat stok: daftar panjang (sampai 500 baris) di-scroll, judul kolom tetap terlihat */
+.tw{max-height:70vh;overflow:auto}
+.t thead th{position:sticky;top:0;z-index:1}

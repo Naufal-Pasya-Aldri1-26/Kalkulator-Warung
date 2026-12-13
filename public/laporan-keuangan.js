@@ -1,142 +1,26 @@
-(() => {
-    const $ = id => document.getElementById(id);
-    const form = $('report-form');
-    const startInput = $('date-start');
-    const endInput = $('date-end');
-    const message = $('report-message');
-    const dailyRows = $('daily-rows');
-    const productRows = $('product-rows');
-    const monthlyRows = $('monthly-rows');
-
-    const money = value => new Intl.NumberFormat('id-ID', {
-        style: 'currency', currency: 'IDR', maximumFractionDigits: 0
-    }).format(Number(value) || 0);
-    const number = value => new Intl.NumberFormat('id-ID').format(Number(value) || 0);
-
-    function localDateString(date) {
-        const pad = value => String(value).padStart(2, '0');
-        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+'use strict';
+(m=>{
+  m.innerHTML=ph('Laporan Keuangan','Pilih rentang tanggal untuk melihat ringkasan keuangan.')+`<section class="card">${dr('fa','fb')}</section><div id="lr"></div>`;
+  let tok=0;
+  const th='<th class="n">Pembelian</th><th class="n">Penjualan</th><th class="n">Keuntungan kotor</th><th class="n">Pengeluaran</th><th class="n">Keuntungan bersih</th>';
+  const cells=r=>`<td class="n" data-l="Pembelian">${rp(r.pembelian)}</td><td class="n" data-l="Penjualan">${rp(r.penjualan)}</td><td class="n" data-l="Keuntungan kotor">${rp(r.laba_kotor)}</td><td class="n" data-l="Pengeluaran">${rp(r.pengeluaran)}</td><td class="n ${r.laba_bersih<0?'neg':''}" data-l="Keuntungan bersih"><b>${rp(r.laba_bersih)}</b></td>`;
+  const draw=async()=>{
+    const a=$('#fa').value,b=$('#fb').value,er=$('#de');
+    if(!a||!b||a>b){er.textContent='Tanggal awal harus sebelum atau sama dengan tanggal akhir.';return}er.textContent='';
+    const my=++tok;$('#lr').innerHTML=loading('Memuat laporan…');
+    try{
+      const d=await api(`/api/laporan-keuangan?mulai=${encodeURIComponent(a)}&akhir=${encodeURIComponent(b)}`);
+      if(my!==tok)return;
+      const T=d.ringkasan,harian=[...d.harian].reverse(),bulanan=[...d.bulanan].reverse(),top=d.barang_teratas;
+      $('#lr').innerHTML=`<div class="stats">${stat('Total penjualan',rp(T.total_penjualan),'cart')}${stat('Pembelian stok',rp(T.total_pembelian),'download')}${stat('Keuntungan kotor',rp(T.laba_kotor),'chart')}${stat('Pengeluaran operasional',rp(T.total_pengeluaran),'wallet')}${stat('Keuntungan bersih',`<span class="${T.laba_bersih<0?'neg':''}">${rp(T.laba_bersih)}</span>`,'check')}${stat('Jumlah transaksi',T.jumlah_penjualan+T.jumlah_pembelian,'list')}</div>
+      <section class="card"><h2>Rincian harian</h2><div class="tw"><table class="t"><thead><tr><th>Tanggal</th>${th}</tr></thead><tbody>${harian.map(x=>`<tr><td class="nm">${fd(x.tanggal)}</td>${cells(x)}</tr>`).join('')||'<tr><td colspan="6" class="empty">Tidak ada data pada rentang ini.</td></tr>'}</tbody></table></div></section>
+      <section class="card"><h2>Rekap bulanan</h2><div class="tw"><table class="t"><thead><tr><th>Bulan</th>${th}</tr></thead><tbody>${bulanan.map(x=>`<tr><td class="nm">${new Date(x.bulan+'-01T00:00').toLocaleDateString('id-ID',{month:'long',year:'numeric'})}</td>${cells(x)}</tr>`).join('')||'<tr><td colspan="6" class="empty">Tidak ada data pada rentang ini.</td></tr>'}</tbody></table></div></section>
+      <section class="card"><h2>10 barang dengan keuntungan kotor terbesar</h2><div class="tw"><table class="t"><thead><tr><th>Barang</th><th class="n">Terjual</th><th class="n">Penjualan</th><th class="n">Keuntungan kotor</th></tr></thead><tbody>${top.map((o,i)=>`<tr><td class="nm">${i+1}. ${esc(o.nama_barang)}</td><td class="n" data-l="Terjual">${o.jumlah_terjual}</td><td class="n" data-l="Penjualan">${rp(o.omzet)}</td><td class="n pos" data-l="Keuntungan kotor">${rp(o.laba_kotor)}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">Belum ada penjualan pada rentang ini.</td></tr>'}</tbody></table></div></section>`;
+    }catch(e){
+      if(my!==tok||e.status===401)return;
+      if(e.status===400){er.textContent=e.message;$('#lr').innerHTML='';return}
+      showErr($('#lr'),e,draw);
     }
-
-    function addCell(row, value, className = '') {
-        const cell = document.createElement('td');
-        cell.textContent = value;
-        if (className) cell.className = className;
-        row.appendChild(cell);
-    }
-
-    async function loadReport(event) {
-        if (event) event.preventDefault();
-        const mulai = startInput.value;
-        const akhir = endInput.value;
-        if (!mulai || !akhir || mulai > akhir) {
-            message.textContent = 'Pilih rentang tanggal yang valid.';
-            return;
-        }
-
-        const submitButton = form.querySelector('button[type="submit"]');
-        submitButton.disabled = true;
-        message.textContent = 'Menghitung laporan...';
-        try {
-            const query = new URLSearchParams({ mulai, akhir });
-            const response = await fetch(`/api/laporan-keuangan?${query}`, {
-                credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }
-            });
-            const text = await response.text();
-            let data;
-            try { data = text ? JSON.parse(text) : {}; }
-            catch { throw new Error(`Server tidak mengirim JSON yang valid (HTTP ${response.status}).`); }
-            if (!response.ok) {
-                const diagnostic = data.detail ? `
-Detail: ${data.detail}` : '';
-                const code = data.code ? ` [${data.code}]` : '';
-                throw new Error(`${data.error || `Permintaan gagal (HTTP ${response.status}).`}${code}${diagnostic}`);
-            }
-
-            const s = data.ringkasan || {};
-            const fields = {
-                'total-penjualan': money(s.total_penjualan),
-                'total-pembelian': money(s.total_pembelian),
-                'modal-terjual': money(s.modal_barang_terjual),
-                'laba-kotor': money(s.laba_kotor),
-                'total-pengeluaran': money(s.total_pengeluaran),
-                'laba-bersih': money(s.laba_bersih),
-                'jumlah-penjualan': `${number(s.jumlah_penjualan)} transaksi penjualan`,
-                'jumlah-pembelian': `${number(s.jumlah_pembelian)} transaksi pembelian`,
-                'jumlah-pengeluaran': `${number(s.jumlah_pengeluaran)} catatan pengeluaran`
-            };
-            for (const [id, value] of Object.entries(fields)) $(id).textContent = value;
-
-            dailyRows.replaceChildren();
-            if (!data.harian?.length) {
-                const row = dailyRows.insertRow();
-                addCell(row, 'Tidak ada transaksi atau pengeluaran pada periode ini.');
-                row.firstChild.colSpan = 6;
-            } else {
-                for (const day of data.harian) {
-                    const row = dailyRows.insertRow();
-                    addCell(row, day.tanggal);
-                    addCell(row, money(day.penjualan));
-                    addCell(row, money(day.pembelian));
-                    addCell(row, money(day.laba_kotor));
-                    addCell(row, money(day.pengeluaran));
-                    addCell(row, money(day.laba_bersih), Number(day.laba_bersih) < 0 ? 'negative-value' : '');
-                }
-            }
-
-            monthlyRows.replaceChildren();
-            if (!data.bulanan?.length) {
-                const row = monthlyRows.insertRow();
-                addCell(row, 'Tidak ada data bulanan pada periode ini.');
-                row.firstChild.colSpan = 6;
-            } else {
-                for (const month of data.bulanan) {
-                    const row = monthlyRows.insertRow();
-                    addCell(row, month.bulan);
-                    addCell(row, money(month.penjualan));
-                    addCell(row, money(month.pembelian));
-                    addCell(row, money(month.laba_kotor));
-                    addCell(row, money(month.pengeluaran));
-                    addCell(row, money(month.laba_bersih), Number(month.laba_bersih) < 0 ? 'negative-value' : '');
-                }
-            }
-
-            productRows.replaceChildren();
-            if (!data.barang_teratas?.length) {
-                const row = productRows.insertRow();
-                addCell(row, 'Belum ada penjualan pada periode ini.');
-                row.firstChild.colSpan = 5;
-            } else {
-                for (const product of data.barang_teratas) {
-                    const row = productRows.insertRow();
-                    addCell(row, product.nama_barang || '-');
-                    addCell(row, number(product.jumlah_terjual));
-                    addCell(row, money(product.omzet));
-                    addCell(row, money(product.modal_terjual));
-                    addCell(row, money(product.laba_kotor));
-                }
-            }
-            message.textContent = `Laporan ${mulai} sampai ${akhir} berhasil diperbarui.`;
-        } catch (error) {
-            message.textContent = `Laporan gagal dimuat: ${error.message}`;
-            dailyRows.replaceChildren();
-            productRows.replaceChildren();
-            monthlyRows.replaceChildren();
-            const monthlyError = monthlyRows.insertRow();
-            addCell(monthlyError, 'Data tidak dapat dimuat.'); monthlyError.firstChild.colSpan = 6;
-            const dailyError = dailyRows.insertRow();
-            addCell(dailyError, 'Data tidak dapat dimuat.'); dailyError.firstChild.colSpan = 6;
-            const productError = productRows.insertRow();
-            addCell(productError, 'Data tidak dapat dimuat.'); productError.firstChild.colSpan = 5;
-        } finally {
-            submitButton.disabled = false;
-        }
-    }
-
-    const today = new Date();
-    const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
-    startInput.value = localDateString(firstDay);
-    endInput.value = localDateString(today);
-    form.addEventListener('submit', loadReport);
-    loadReport();
-})();
+  };
+  $('#fa').onchange=$('#fb').onchange=draw;draw();
+})($('#main'));

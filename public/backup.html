@@ -1,58 +1,24 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Backup dan Pemulihan - WarungDB</title>
-    <link rel="stylesheet" href="style.css">
-    <link rel="stylesheet" href="backup.css">
-    <script src="navigation.js" defer></script>
-    <script src="backup.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backup Data — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="backup.css">
 </head>
-<body>
-<main class="container">
-    <h1>Backup dan Pemulihan Data</h1>
-    <p class="muted">Simpan salinan data WarungDB dan pulihkan kembali bila diperlukan.</p>
-    <nav id="menu-utama" aria-label="Navigasi utama"></nav>
-
-    <section class="backup-panel">
-        <div class="backup-heading">
-            <span class="backup-symbol" aria-hidden="true">↓</span>
-            <div>
-                <h2>Unduh backup</h2>
-                <p>Unduh salinan data barang, transaksi, detail transaksi, dan pengeluaran dalam satu file JSON.</p>
-            </div>
-        </div>
-        <button id="download-backup" type="button">Unduh Backup Sekarang</button>
-        <p class="backup-note">Simpan file di tempat yang aman, terpisah dari komputer atau akun hosting yang menjalankan aplikasi.</p>
-    </section>
-
-    <section class="backup-panel restore-panel">
-        <div class="backup-heading">
-            <span class="backup-symbol restore-symbol" aria-hidden="true">↑</span>
-            <div>
-                <h2>Pulihkan dari backup</h2>
-                <p>Pilih file JSON backup WarungDB yang sebelumnya diunduh.</p>
-            </div>
-        </div>
-        <label for="backup-file">File backup (.json)</label>
-        <input id="backup-file" type="file" accept="application/json,.json">
-        <p id="backup-preview" class="backup-preview" aria-live="polite">Belum ada file yang dipilih.</p>
-
-        <div class="restore-warning" role="note">
-            <strong>Perhatian:</strong> pemulihan akan mengganti seluruh isi data pada empat tabel WarungDB dengan data dari file backup. Data terbaru yang belum tercakup di dalam file akan tertimpa. Buat backup terbaru sebelum melakukan pemulihan.
-        </div>
-
-        <label class="confirm-label" for="restore-confirm">
-            <input id="restore-confirm" type="checkbox">
-            Saya memahami bahwa pemulihan akan mengganti data saat ini.
-        </label>
-        <label for="confirm-word">Ketik <strong>PULIHKAN</strong> untuk mengaktifkan tombol pemulihan.</label>
-        <input id="confirm-word" type="text" autocomplete="off" placeholder="PULIHKAN">
-        <button id="restore-backup" type="button" class="danger" disabled>Pulihkan Data</button>
-    </section>
-
-    <p id="backup-message" class="backup-message" role="status" aria-live="polite"></p>
-</main>
+<body data-page="backup">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="backup.js"></script>
 </body>
 </html>

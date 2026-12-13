@@ -1,43 +1,24 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Riwayat Perubahan Stok - WarungDB</title>
-    <link rel="stylesheet" href="style.css">
-    <link rel="stylesheet" href="riwayat-stok.css">
-    <script src="navigation.js" defer></script>
-    <script src="riwayat-stok.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Riwayat Stok — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="riwayat-stok.css">
 </head>
-<body>
-<main class="container">
-    <h1>Riwayat Perubahan Stok</h1>
-    <p class="stock-history-intro">Catatan barang masuk dari pembelian, barang keluar dari penjualan, dan penyesuaian hasil stok opname.</p>
-    <nav id="menu-utama" aria-label="Navigasi utama"></nav>
-
-    <section>
-        <h2>Filter Periode</h2>
-        <form id="history-filter" class="stock-history-filter">
-            <div><label for="history-start">Dari tanggal</label><input id="history-start" type="date" required></div>
-            <div><label for="history-end">Sampai tanggal</label><input id="history-end" type="date" required></div>
-            <button type="submit">Tampilkan</button>
-            <button id="history-reload" type="button" class="secondary">Muat ulang</button>
-        </form>
-        <p id="history-message" role="status" aria-live="polite">Memuat riwayat...</p>
-    </section>
-
-    <section>
-        <h2>Daftar Perubahan Stok</h2>
-        <div class="stock-history-table-wrap">
-            <table>
-                <thead>
-                    <tr><th>Tanggal</th><th>Jenis perubahan</th><th>Barang</th><th>Perubahan</th><th>Stok sebelum</th><th>Stok sesudah</th><th>Keterangan</th></tr>
-                </thead>
-                <tbody id="stock-history-rows"><tr><td colspan="7">Memuat riwayat...</td></tr></tbody>
-            </table>
-        </div>
-        <p class="stock-history-note">Riwayat menampilkan maksimal 500 perubahan terbaru pada rentang tanggal yang dipilih. Nilai stok sebelum/sesudah tersedia untuk stok opname; transaksi pembelian dan penjualan menampilkan jumlah perubahan karena snapshot stok historisnya tidak tersimpan pada tabel transaksi lama.</p>
-    </section>
-</main>
+<body data-page="rstok">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="riwayat-stok.js"></script>
 </body>
 </html>

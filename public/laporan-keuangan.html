@@ -1,81 +1,24 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Laporan Keuangan - WarungDB</title>
-    <link rel="stylesheet" href="style.css">
-    <link rel="stylesheet" href="laporan-keuangan.css">
-    <script src="navigation.js" defer></script>
-    <script src="laporan-keuangan.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Laporan Keuangan — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="laporan-keuangan.css">
 </head>
-<body>
-<main class="container">
-    <h1>Laporan Keuangan</h1>
-    <p class="muted">Ringkasan penjualan, modal barang terjual, pembelian stok, dan pengeluaran pada periode tertentu.</p>
-    <nav id="menu-utama" aria-label="Navigasi utama"></nav>
-
-    <section class="finance-filter">
-        <h2>Periode Laporan</h2>
-        <form id="report-form" class="finance-filter-grid">
-            <div>
-                <label for="date-start">Dari tanggal</label>
-                <input id="date-start" type="date" required>
-            </div>
-            <div>
-                <label for="date-end">Sampai tanggal</label>
-                <input id="date-end" type="date" required>
-            </div>
-            <button type="submit">Tampilkan Laporan</button>
-        </form>
-        <p id="report-message" role="status" aria-live="polite">Memuat laporan...</p>
-    </section>
-
-    <section>
-        <h2>Ringkasan Keuangan</h2>
-        <div class="finance-summary">
-            <article class="finance-stat"><span>Total penjualan</span><strong id="total-penjualan">Rp0</strong><small id="jumlah-penjualan">0 transaksi penjualan</small></article>
-            <article class="finance-stat"><span>Pembelian stok</span><strong id="total-pembelian">Rp0</strong><small id="jumlah-pembelian">0 transaksi pembelian</small></article>
-            <article class="finance-stat"><span>Modal barang terjual</span><strong id="modal-terjual">Rp0</strong><small>Modal dari barang yang terjual</small></article>
-            <article class="finance-stat"><span>Laba kotor</span><strong id="laba-kotor">Rp0</strong><small>Penjualan dikurangi modal terjual</small></article>
-            <article class="finance-stat"><span>Pengeluaran operasional</span><strong id="total-pengeluaran">Rp0</strong><small id="jumlah-pengeluaran">0 catatan pengeluaran</small></article>
-            <article class="finance-stat finance-stat-highlight"><span>Laba bersih</span><strong id="laba-bersih">Rp0</strong><small>Laba kotor dikurangi pengeluaran operasional</small></article>
-        </div>
-    </section>
-
-    <section>
-        <h2>Rincian Harian</h2>
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th>Tanggal</th><th>Penjualan</th><th>Pembelian stok</th><th>Laba kotor</th><th>Pengeluaran</th><th>Laba bersih</th></tr></thead>
-                <tbody id="daily-rows"><tr><td colspan="6">Memuat data...</td></tr></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2>Rekap Bulanan</h2>
-        <p class="finance-explanation">Ringkasan setiap bulan di dalam rentang tanggal yang dipilih.</p>
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th>Bulan</th><th>Penjualan</th><th>Pembelian stok</th><th>Laba kotor</th><th>Pengeluaran</th><th>Laba bersih</th></tr></thead>
-                <tbody id="monthly-rows"><tr><td colspan="6">Memuat data...</td></tr></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2>Barang dengan Laba Kotor Tertinggi</h2>
-        <p class="finance-explanation">Daftar hingga 10 barang teratas berdasarkan laba kotor pada periode yang dipilih.</p>
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th>Barang</th><th>Jumlah terjual</th><th>Omzet</th><th>Modal terjual</th><th>Laba kotor</th></tr></thead>
-                <tbody id="product-rows"><tr><td colspan="5">Memuat data...</td></tr></tbody>
-            </table>
-        </div>
-    </section>
-
-    <p class="finance-footnote">Catatan perhitungan: laba bersih pada laporan ini adalah laba kotor penjualan dikurangi pengeluaran operasional yang dicatat di WarungDB. Pembelian stok ditampilkan terpisah dan tidak dikurangkan lagi dari laba bersih, karena modal barang yang sudah terjual dihitung dari detail transaksi penjualan.</p>
-</main>
+<body data-page="laporan">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="laporan-keuangan.js"></script>
 </body>
 </html>

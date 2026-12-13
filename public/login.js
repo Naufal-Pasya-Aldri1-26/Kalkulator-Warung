@@ -1,126 +1,39 @@
-"use strict";
+'use strict';
+const $=s=>document.querySelector(s);
+const lb=$('#lb'),le=$('#le');
+let busy=false;
 
-// Pastikan elemen halaman login sudah tersedia sebelum memasang event.
-const form = document.getElementById("login-form");
-const usernameInput = document.getElementById("username");
-const passwordInput = document.getElementById("password");
-const message = document.getElementById("login-message");
-const submitButton = document.getElementById("submit-button");
-const togglePasswordButton = document.getElementById("toggle-password");
+$('#tg').onclick=e=>{const i=$('#pw'),sh=i.type==='password';i.type=sh?'text':'password';e.target.textContent=sh?'Sembunyikan':'Tampilkan';e.target.setAttribute('aria-pressed',sh)};
 
-function showMessage(text, type = "error") {
-    if (!message) return;
-    message.textContent = text;
-    message.classList.toggle("message-error", type === "error");
-    message.classList.toggle("message-success", type === "success");
-}
+// Pengguna yang sudah masuk langsung diarahkan ke aplikasi.
+fetch('/auth/session',{credentials:'same-origin',headers:{Accept:'application/json'}})
+  .then(r=>r.ok?r.json():null)
+  .then(d=>{if(d&&d.authenticated)location.replace('/dashboard.html')})
+  .catch(()=>{});
 
-function setLoading(loading) {
-    if (!submitButton) return;
-    submitButton.disabled = loading;
-    const label = submitButton.querySelector(".button-label");
-    if (label) label.textContent = loading ? "Memeriksa..." : "Masuk";
-}
+const MSG={
+  400:'Isi nama pengguna dan kata sandi terlebih dahulu.',
+  401:'Nama pengguna atau kata sandi tidak sesuai.'
+};
 
-// Jika ID HTML tidak cocok, tampilkan sebabnya di console, bukan gagal diam-diam.
-if (!form || !usernameInput || !passwordInput || !message || !submitButton || !togglePasswordButton) {
-    console.error("Halaman login tidak lengkap. Periksa ID login-form, username, password, login-message, submit-button, dan toggle-password di login.html.");
-    if (message) showMessage("Halaman login belum terpasang dengan benar. Muat ulang halaman atau hubungi administrator.");
-} else {
-    togglePasswordButton.addEventListener("click", () => {
-        const showPassword = passwordInput.type === "password";
-        passwordInput.type = showPassword ? "text" : "password";
-        togglePasswordButton.setAttribute("aria-pressed", String(showPassword));
-        togglePasswordButton.setAttribute(
-            "aria-label",
-            showPassword ? "Sembunyikan password" : "Tampilkan password"
-        );
-        passwordInput.focus();
+$('#lf').onsubmit=async e=>{
+  e.preventDefault();if(busy)return;
+  const u=$('#u'),p=$('#pw');u.removeAttribute('aria-invalid');p.removeAttribute('aria-invalid');
+  if(!u.value.trim()||!p.value){const b=u.value.trim()?p:u;le.textContent=MSG[400];b.setAttribute('aria-invalid','true');b.focus();return}
+  le.textContent='';busy=true;lb.classList.add('load');lb.textContent='Memeriksa…';
+  try{
+    const r=await fetch('/auth/login',{
+      method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/json',Accept:'application/json'},
+      body:JSON.stringify({username:u.value.trim(),password:p.value})
     });
-
-    form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        showMessage("");
-
-        const username = usernameInput.value.trim();
-        const password = passwordInput.value;
-
-        if (!username || !password) {
-            showMessage("Masukkan username dan password terlebih dahulu.");
-            (!username ? usernameInput : passwordInput).focus();
-            return;
-        }
-
-        setLoading(true);
-        try {
-            const response = await fetch("/auth/login", {
-                method: "POST",
-                credentials: "same-origin",
-                cache: "no-store",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Accept": "application/json"
-                },
-                body: JSON.stringify({ username, password })
-            });
-
-            const contentType = response.headers.get("content-type") || "";
-            let result = {};
-            if (contentType.includes("application/json")) {
-                result = await response.json();
-            }
-
-            if (!response.ok) {
-                if (response.status === 401) {
-                    throw new Error(result.error || "Username atau password tidak sesuai.");
-                }
-                if (response.status === 404) {
-                    throw new Error("Endpoint login tidak ditemukan. Periksa pemasangan route /auth/login pada server.js.");
-                }
-                if (response.status >= 500) {
-                    throw new Error(result.error || "Terjadi kesalahan pada server. Periksa log hosting.");
-                }
-                throw new Error(result.error || `Login gagal (HTTP ${response.status}).`);
-            }
-
-            if (!result.authenticated && !result.success) {
-                // Endpoint yang benar mengembalikan respons JSON setelah login berhasil.
-                // Jika format respons server berbeda, jangan mengarahkan pengguna secara keliru.
-                if (!contentType.includes("application/json")) {
-                    throw new Error("Respons server tidak dikenali. Periksa route /auth/login.");
-                }
-            }
-
-            passwordInput.value = "";
-            window.location.assign("/");
-        } catch (error) {
-            console.error("Login gagal:", error);
-            if (error instanceof TypeError) {
-                showMessage("Tidak dapat terhubung ke server. Periksa koneksi internet lalu coba lagi.");
-            } else {
-                showMessage(error.message || "Login gagal. Silakan coba kembali.");
-            }
-            passwordInput.focus();
-            passwordInput.select();
-        } finally {
-            setLoading(false);
-        }
-    });
-
-    // Periksa sesi sebelumnya. Kegagalan pemeriksaan ini tidak menghalangi login.
-    (async () => {
-        try {
-            const response = await fetch("/auth/session", {
-                method: "GET",
-                credentials: "same-origin",
-                cache: "no-store",
-                headers: { "Accept": "application/json" }
-            });
-            if (!response.ok) return;
-            const result = await response.json();
-            if (result.authenticated) window.location.replace("/");
-        } catch (error) {
-            console.warn("Pemeriksaan sesi dilewati:", error);
-        }
-    })();
-}
+    let d=null;try{d=await r.json()}catch(x){}
+    if(r.ok){location.href='/dashboard.html';return}
+    le.textContent=MSG[r.status]||(d&&d.error)||`Login gagal (${r.status}). Coba lagi.`;
+    if(r.status===401){p.value='';p.setAttribute('aria-invalid','true');p.focus()}
+  }catch(x){
+    le.textContent='Tidak dapat terhubung ke server. Periksa koneksi Anda lalu coba lagi.';
+  }
+  busy=false;lb.classList.remove('load');lb.textContent='Masuk';
+};
+$('#u').focus();

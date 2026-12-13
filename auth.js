@@ -259,6 +259,7 @@ function createAuth({
             "/login.html",
             "/login.css",
             "/login.js",
+            "/style.css",
             "/favicon.ico"
         ]);
 

@@ -1,0 +1,2260 @@
+================================================================================
+FILE: auth.js
+================================================================================
+"use strict";
+
+const crypto = require("crypto");
+const { promisify } = require("util");
+
+const scryptAsync = promisify(crypto.scrypt);
+const SESSION_COOKIE = "warungdb_session";
+const SESSION_DURATION_SECONDS = 12 * 60 * 60;
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 30;
+const API_PREFIXES = [
+    "/barang",
+    "/transaksi",
+    "/pengeluaran",
+    "/pembelian",
+    "/penjualan",
+    "/riwayat-transaksi",
+    "/stok-menipis",
+    "/dashboard"
+];
+
+function safeStringEqual(left, right) {
+    const a = Buffer.from(String(left));
+    const b = Buffer.from(String(right));
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function hashPassword(password) {
+    if (typeof password !== "string" || password.length < 12) {
+        throw new Error("Password administrator harus memiliki minimal 12 karakter.");
+    }
+
+    const salt = crypto.randomBytes(16);
+    const key = await scryptAsync(password, salt, 64, {
+        N: 16384,
+        r: 8,
+        p: 1,
+        maxmem: 64 * 1024 * 1024
+    });
+
+    return `scrypt$${salt.toString("hex")}$${key.toString("hex")}`;
+}
+
+async function verifyPassword(password, storedHash) {
+    if (typeof password !== "string" || typeof storedHash !== "string") {
+        return false;
+    }
+
+    const parts = storedHash.split("$");
+    if (parts.length !== 3 || parts[0] !== "scrypt") {
+        return false;
+    }
+
+    const saltHex = parts[1];
+    const keyHex = parts[2];
+    if (!/^[a-f0-9]{32}$/i.test(saltHex) || !/^[a-f0-9]{128}$/i.test(keyHex)) {
+        return false;
+    }
+
+    const expected = Buffer.from(keyHex, "hex");
+    const actual = await scryptAsync(password, Buffer.from(saltHex, "hex"), expected.length, {
+        N: 16384,
+        r: 8,
+        p: 1,
+        maxmem: 64 * 1024 * 1024
+    });
+
+    return crypto.timingSafeEqual(expected, actual);
+}
+
+function readCookie(req, name) {
+    const header = req.headers && req.headers.cookie;
+    if (!header) return null;
+
+    for (const part of header.split(";")) {
+        const separator = part.indexOf("=");
+        if (separator === -1) continue;
+        const key = part.slice(0, separator).trim();
+        if (key === name) {
+            const value = part.slice(separator + 1).trim();
+            try {
+                return decodeURIComponent(value);
+            } catch {
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+function isApiPath(pathname) {
+    return API_PREFIXES.some(
+        prefix => pathname === prefix || pathname.startsWith(`${prefix}/`)
+    );
+}
+
+function createAuth({
+    adminUsername,
+    adminPasswordHash,
+    sessionSecret,
+    secureCookies = false
+}) {
+    if (!adminUsername || !adminPasswordHash || !sessionSecret) {
+        throw new Error(
+            "Autentikasi belum dikonfigurasi. Isi ADMIN_USERNAME, ADMIN_PASSWORD_HASH, dan SESSION_SECRET."
+        );
+    }
+    if (String(sessionSecret).length < 32) {
+        throw new Error("SESSION_SECRET harus memiliki minimal 32 karakter.");
+    }
+
+    const activeSessions = new Map();
+    const loginAttempts = new Map();
+
+    function sign(payload) {
+        const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+        const signature = crypto
+            .createHmac("sha256", sessionSecret)
+            .update(encoded)
+            .digest("base64url");
+        return `${encoded}.${signature}`;
+    }
+
+    function getSession(req) {
+        const token = readCookie(req, SESSION_COOKIE);
+        if (!token) return null;
+
+        const separator = token.lastIndexOf(".");
+        if (separator < 1) return null;
+
+        const encoded = token.slice(0, separator);
+        const suppliedSignature = token.slice(separator + 1);
+        const expectedSignature = crypto
+            .createHmac("sha256", sessionSecret)
+            .update(encoded)
+            .digest("base64url");
+
+        if (!safeStringEqual(suppliedSignature, expectedSignature)) return null;
+
+        let payload;
+        try {
+            payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+        } catch {
+            return null;
+        }
+
+        if (
+            !payload ||
+            typeof payload.sid !== "string" ||
+            typeof payload.exp !== "number" ||
+            payload.exp <= Math.floor(Date.now() / 1000)
+        ) {
+            return null;
+        }
+
+        const active = activeSessions.get(payload.sid);
+        if (!active || active.exp !== payload.exp) return null;
+        return { sid: payload.sid, username: active.username, exp: active.exp };
+    }
+
+    function setSessionCookie(res, token) {
+        const attributes = [
+            `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            `Max-Age=${SESSION_DURATION_SECONDS}`
+        ];
+        if (secureCookies) attributes.push("Secure");
+        res.setHeader("Set-Cookie", attributes.join("; "));
+    }
+
+    function clearSessionCookie(res) {
+        const attributes = [
+            `${SESSION_COOKIE}=`,
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=0"
+        ];
+        if (secureCookies) attributes.push("Secure");
+        res.setHeader("Set-Cookie", attributes.join("; "));
+    }
+
+    function getAttemptState(key) {
+        const now = Date.now();
+        const state = loginAttempts.get(key);
+        if (!state || now - state.startedAt > RATE_LIMIT_WINDOW_MS) {
+            const fresh = { startedAt: now, count: 0 };
+            loginAttempts.set(key, fresh);
+            return fresh;
+        }
+        return state;
+    }
+
+    async function login(req, res) {
+        const ip = String(req.ip || (req.socket && req.socket.remoteAddress) || "unknown");
+        const attempt = getAttemptState(ip);
+        if (attempt.count >= MAX_LOGIN_ATTEMPTS) {
+            return res.status(429).json({ error: "Terlalu banyak percobaan. Coba lagi dalam 15 menit." });
+        }
+
+        const username = req.body && typeof req.body.username === "string"
+            ? req.body.username.trim()
+            : "";
+        const password = req.body && typeof req.body.password === "string"
+            ? req.body.password
+            : "";
+
+        if (!username || !password || username.length > 100 || password.length > 200) {
+            attempt.count += 1;
+            return res.status(400).json({ error: "Masukkan username dan password." });
+        }
+
+        let passwordMatches = false;
+        try {
+            // Always verify the password hash, even when the username is incorrect.
+            passwordMatches = await verifyPassword(password, adminPasswordHash);
+        } catch (error) {
+            console.error("Verifikasi password gagal:", error.message);
+            return res.status(500).json({ error: "Login tidak dapat diproses saat ini." });
+        }
+
+        if (!safeStringEqual(username, adminUsername) || !passwordMatches) {
+            attempt.count += 1;
+            return res.status(401).json({ error: "Username atau password tidak sesuai." });
+        }
+
+        loginAttempts.delete(ip);
+        const now = Math.floor(Date.now() / 1000);
+        const sid = crypto.randomBytes(32).toString("hex");
+        const exp = now + SESSION_DURATION_SECONDS;
+
+        // Server-side session registry allows logout to invalidate the session immediately.
+        activeSessions.set(sid, { username: adminUsername, exp });
+        const token = sign({ sid, exp });
+        setSessionCookie(res, token);
+        return res.json({ message: "Login berhasil." });
+    }
+
+    function logout(req, res) {
+        const session = getSession(req);
+        if (session) activeSessions.delete(session.sid);
+        clearSessionCookie(res);
+        return res.json({ message: "Logout berhasil." });
+    }
+
+    function session(req, res) {
+        const current = getSession(req);
+        if (!current) {
+            return res.json({ authenticated: false });
+        }
+        return res.json({ authenticated: true, username: current.username });
+    }
+
+    function requireAuthentication(req, res, next) {
+        const publicPaths = new Set([
+            "/login",
+            "/login.html",
+            "/login.css",
+            "/login.js",
+            "/favicon.ico"
+        ]);
+
+        if (publicPaths.has(req.path)) return next();
+
+        const current = getSession(req);
+        if (current) {
+            req.warungUser = { username: current.username };
+            return next();
+        }
+
+        if (isApiPath(req.path) || req.path.startsWith("/api/")) {
+            return res.status(401).json({ error: "Sesi berakhir. Silakan login kembali." });
+        }
+
+        return res.redirect(302, "/login.html");
+    }
+
+    return {
+        login,
+        logout,
+        session,
+        requireAuthentication
+    };
+}
+
+module.exports = {
+    createAuth,
+    hashPassword,
+    verifyPassword
+};
+
+================================================================================
+FILE: public/backup.css
+================================================================================
+/* Backup data */
+.bk{max-width:640px}
+
+================================================================================
+FILE: public/backup.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backup Data — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="backup.css">
+</head>
+<body data-page="backup">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="backup.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/backup.js
+================================================================================
+'use strict';
+(m=>{
+  m.innerHTML=ph('Backup Data','Simpan salinan data toko Anda agar aman bila komputer rusak atau hilang.')
+   +`<section class="card bk"><h2>Buat salinan data</h2><p class="mu" style="margin:8px 0 16px">Lakukan backup secara berkala, misalnya seminggu sekali. Simpan filenya di tempat lain, seperti flashdisk atau penyimpanan online.</p><button class="btn p" id="bk">${ic('db')}Buat backup sekarang</button><p id="bm" role="status" style="margin-top:16px"></p></section>`;
+  $('#bk').onclick=e=>{const b=e.currentTarget;b.classList.add('load');b.textContent='Membuat backup…';$('#bm').textContent='';
+    setTimeout(()=>{b.classList.remove('load');b.innerHTML=ic('db')+'Buat backup sekarang';$('#bm').innerHTML='<span class="bd aman"><i></i>Simulasi berhasil</span> <span class="mu">Pada aplikasi asli, file backup akan dibuat di sini. Prototipe ini tidak membuat file apa pun.</span>';toast('Backup disimulasikan. Tidak ada file yang dibuat.')},1400)};
+})($('#main'));
+
+================================================================================
+FILE: public/dashboard.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Buku Kas — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="dashboard">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="dashboard.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/dashboard.js
+================================================================================
+'use strict';
+(m=>{
+  const t=iso(0),D=sum(t,t),M=sum(t.slice(0,8)+'01',t),cap=S.p.reduce((a,p)=>a+p.s*p.b,0),lw=low().length;
+  const col=(h,r)=>`<section class="card"><h2>${h}</h2><dl class="kv">${[['Pembelian stok',r.beli],['Total penjualan',r.jual],['Keuntungan kotor',r.lk],['Pengeluaran operasional',r.ex]].map(([k,v])=>`<div><dt>${k}</dt><dd>${rp(v)}</dd></div>`).join('')}<div class="tot"><dt>Keuntungan bersih</dt><dd class="${r.ln<0?'neg':''}">${rp(r.ln)}</dd></div></dl></section>`;
+  m.innerHTML=ph('Buku Kas','Ringkasan toko Anda.')+(lw?`<a class="alert" href="stok-menipis.html">${ic('alert')}<span><b>${lw} barang perlu dibeli lagi.</b> Lihat daftar restok</span></a>`:'')
+    +`<div class="stats">${stat('Jenis barang',S.p.length,'box')}${stat('Total unit stok',S.p.reduce((a,p)=>a+p.s,0).toLocaleString('id-ID'),'list')}${stat('Modal tertanam di stok',rp(cap),'wallet')}${stat('Barang stok menipis',lw,'alert',lw?'warn':'')}</div><div class="two">${col('Hari ini',D)}${col('Bulan ini',M)}</div>`;
+})($('#main'));
+
+================================================================================
+FILE: public/index.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Data Barang — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="barang">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="index.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/index.js
+================================================================================
+'use strict';
+function pform(p,done){
+  const e=!!p,v=(k,d='')=>e?p[k]:d;
+  dlg.onclose=null;
+  dlg.innerHTML=`<form class="dc" novalidate><h2>${e?'Ubah barang':'Tambah barang'}</h2><label class="f">Nama barang<input name="n" value="${e?esc(p.n):''}" autocomplete="off"></label><div class="g2"><label class="f">Harga beli (Rp)<input name="b" type="number" min="0" step="any" inputmode="decimal" value="${v('b')}"></label><label class="f">Harga jual (Rp)<input name="j" type="number" min="0" step="any" inputmode="decimal" value="${v('j')}"></label></div><div class="g2"><label class="f">Jumlah stok<input name="s" type="number" min="0" step="1" inputmode="numeric" value="${v('s')}"></label><label class="f">Stok minimum<input name="m" type="number" min="0" step="1" inputmode="numeric" value="${v('m',5)}"><small>Barang ditandai “Stok rendah” saat stok mencapai angka ini.</small></label></div><p class="err" id="fe" role="alert"></p><div class="da"><button type="button" class="btn s" id="cx">Batal</button><button class="btn p">${e?'Simpan perubahan':'Tambah barang'}</button></div></form>`;
+  const f=dlg.firstElementChild;$('#cx',f).onclick=()=>dlg.close();
+  f.onsubmit=ev=>{ev.preventDefault();const d=Object.fromEntries(new FormData(f));let bad=[];
+    $$('input',f).forEach(i=>i.removeAttribute('aria-invalid'));
+    if(!d.n.trim())bad.push('n');['b','j','s','m'].forEach(k=>{if(d[k]===''||isNaN(+d[k])||+d[k]<0||((k==='s'||k==='m')&&!Number.isInteger(+d[k])))bad.push(k)});
+    if(bad.length){bad.forEach(k=>$(`[name=${k}]`,f).setAttribute('aria-invalid',true));$('#fe').textContent='Periksa kolom yang ditandai merah. Nama wajib diisi; harga dan stok tidak boleh negatif; stok harus bilangan bulat.';$(`[name=${bad[0]}]`,f).focus();return}
+    const o={n:d.n.trim(),b:+d.b,j:+d.j,s:+d.s,m:+d.m};
+    if(e)Object.assign(p,o);else S.p.push({id:S.id++,...o});
+    save();dlg.close();toast(e?`“${o.n}” diperbarui.`:`“${o.n}” ditambahkan.`);done();};
+  dlg.showModal();$('[name=n]',f).focus();
+}
+(m=>{
+  let q='',f='semua',so='baru';
+  const SO={baru:['Terbaru ditambahkan',(a,b)=>b.id-a.id],lama:['Terlama ditambahkan',(a,b)=>a.id-b.id],az:['Nama A–Z',(a,b)=>a.n.localeCompare(b.n)],za:['Nama Z–A',(a,b)=>b.n.localeCompare(a.n)],s1:['Stok paling sedikit',(a,b)=>a.s-b.s],s2:['Stok paling banyak',(a,b)=>b.s-a.s],j1:['Harga jual termurah',(a,b)=>a.j-b.j],j2:['Harga jual termahal',(a,b)=>b.j-a.j],lb:['Laba per barang terbesar',(a,b)=>(b.j-b.b)-(a.j-a.b)]};
+  m.innerHTML=ph('Data Barang','Kelola persediaan, harga beli, dan nilai modal barang warung.',`<button class="btn p" id="add">${ic('plus')}Tambah barang</button>`)
+   +`<div class="stats" id="bs"></div><section class="card"><div class="tool"><label class="f grow">Cari nama barang<span class="inw">${ic('search')}<input id="q" type="search" placeholder="Contoh: beras, minyak, mi instan" autocomplete="off"></span></label><label class="f">Urutkan daftar<select id="so">${Object.entries(SO).map(([k,v])=>`<option value="${k}">${v[0]}</option>`).join('')}</select></label><button class="btn s" id="rs">Atur ulang</button></div><div class="seg" id="sg" role="group" aria-label="Filter kondisi stok"></div><p class="cnt" id="ct" aria-live="polite"></p><div class="tw"><table class="t"><thead><tr><th>Nama</th><th class="n">Harga beli</th><th class="n">Harga jual</th><th class="n">Stok</th><th class="n">Stok minimum</th><th>Status stok</th><th></th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  const draw=()=>{
+    const cnt=k=>S.p.filter(p=>k==='semua'||stt(p)===k).length;
+    $('#bs').innerHTML=stat('Total jenis barang',S.p.length,'box')+stat('Total modal stok',rp(S.p.reduce((a,p)=>a+p.s*p.b,0)),'wallet')+stat('Potensi laba seluruh stok',rp(S.p.reduce((a,p)=>a+p.s*(p.j-p.b),0)),'chart');
+    $('#sg').innerHTML=[['semua','Semua'],['aman','Aman'],['rendah','Stok rendah'],['habis','Habis']].map(([k,t])=>`<button data-k="${k}" aria-pressed="${f===k}">${t} (${cnt(k)})</button>`).join('');
+    const r=S.p.filter(p=>p.n.toLowerCase().includes(q.toLowerCase())&&(f==='semua'||stt(p)===f)).sort(SO[so][1]);
+    $('#ct').textContent=`Menampilkan ${r.length} dari ${S.p.length} barang`;
+    $('#tb').innerHTML=r.map(p=>`<tr class="${stt(p)==='aman'?'':stt(p)==='habis'?'lo':'mid'}"><td class="nm" data-l="Nama">${esc(p.n)}</td><td class="n" data-l="Harga beli">${rp(p.b)}</td><td class="n" data-l="Harga jual">${rp(p.j)}</td><td class="n" data-l="Stok">${p.s}</td><td class="n" data-l="Stok minimum">${p.m}</td><td data-l="Status">${bd(p)}</td><td class="ac"><button class="btn s" data-a="e" data-id="${p.id}" aria-label="Ubah ${esc(p.n)}">Ubah</button><button class="btn dg" data-a="d" data-id="${p.id}" aria-label="Hapus ${esc(p.n)}">Hapus</button></td></tr>`).join('')||`<tr><td colspan="7" class="empty">Tidak ada barang yang cocok. Coba kata lain atau tekan “Atur ulang”.</td></tr>`;
+  };
+  $('#q').oninput=e=>{q=e.target.value;draw()};$('#so').onchange=e=>{so=e.target.value;draw()};
+  $('#sg').onclick=e=>{const k=e.target.closest('button')?.dataset.k;if(k){f=k;draw()}};
+  $('#rs').onclick=()=>{q='';f='semua';so='baru';$('#q').value='';$('#so').value='baru';draw()};
+  $('#add').onclick=()=>pform(null,()=>{draw();renderNav()});
+  $('#tb').onclick=e=>{const b=e.target.closest('button');if(!b)return;const p=prod(+b.dataset.id);
+    if(b.dataset.a==='e')pform(p,()=>{draw();renderNav()});
+    else ask('Hapus barang ini?',`<b>${esc(p.n)}</b> akan dihapus dari daftar. Tindakan ini tidak dapat dibatalkan.`,'Ya, hapus',()=>{S.p=S.p.filter(x=>x!==p);save();draw();renderNav();toast(`“${p.n}” dihapus.`)},true)};
+  draw();renderNav();
+})($('#main'));
+
+================================================================================
+FILE: public/laporan-keuangan.css
+================================================================================
+/* Laporan keuangan: angka rupiah tidak dipecah ke baris baru pada layar lebar */
+@media(min-width:721px){.t td.n,.t th.n{white-space:nowrap}}
+
+================================================================================
+FILE: public/laporan-keuangan.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Laporan Keuangan — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="laporan-keuangan.css">
+</head>
+<body data-page="laporan">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="laporan-keuangan.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/laporan-keuangan.js
+================================================================================
+'use strict';
+(m=>{
+  m.innerHTML=ph('Laporan Keuangan','Pilih rentang tanggal untuk melihat ringkasan keuangan.')+`<section class="card">${dr('fa','fb')}</section><div id="lr"></div>`;
+  const mx=(a,b)=>a>b?a:b,mn=(a,b)=>a<b?a:b;
+  const draw=()=>{const a=$('#fa').value,b=$('#fb').value,er=$('#de');
+    if(!a||!b||a>b){er.textContent='Tanggal awal harus sebelum atau sama dengan tanggal akhir.';return}er.textContent='';
+    const T=sum(a,b),keys=l=>[...new Set([...S.tx,...S.ex].filter(x=>x.d>=a&&x.d<=b).map(x=>x.d.slice(0,l)))].sort().reverse();
+    const row=(k,r)=>`<td class="n" data-l="Pembelian">${rp(r.beli)}</td><td class="n" data-l="Penjualan">${rp(r.jual)}</td><td class="n" data-l="Keuntungan kotor">${rp(r.lk)}</td><td class="n" data-l="Pengeluaran">${rp(r.ex)}</td><td class="n ${r.ln<0?'neg':''}" data-l="Keuntungan bersih"><b>${rp(r.ln)}</b></td>`;
+    const th='<th class="n">Pembelian</th><th class="n">Penjualan</th><th class="n">Keuntungan kotor</th><th class="n">Pengeluaran</th><th class="n">Keuntungan bersih</th>';
+    const tp={};S.tx.filter(t=>t.type==='jual'&&t.d>=a&&t.d<=b).forEach(t=>t.items.forEach(x=>{const o=tp[x.n]||(tp[x.n]={q:0,j:0,l:0});o.q+=x.q;o.j+=x.q*x.pr;o.l+=x.q*(x.pr-x.c)}));
+    const top=Object.entries(tp).sort((x,y)=>y[1].l-x[1].l).slice(0,10);
+    $('#lr').innerHTML=`<div class="stats">${stat('Total penjualan',rp(T.jual),'cart')}${stat('Pembelian stok',rp(T.beli),'download')}${stat('Keuntungan kotor',rp(T.lk),'chart')}${stat('Pengeluaran operasional',rp(T.ex),'wallet')}${stat('Keuntungan bersih',`<span class="${T.ln<0?'neg':''}">${rp(T.ln)}</span>`,'check')}${stat('Jumlah transaksi',T.n,'list')}</div>
+    <section class="card"><h2>Rincian harian</h2><div class="tw"><table class="t"><thead><tr><th>Tanggal</th>${th}</tr></thead><tbody>${keys(10).map(k=>`<tr><td class="nm">${fd(k)}</td>${row(k,sum(k,k))}</tr>`).join('')||'<tr><td colspan="6" class="empty">Tidak ada data pada rentang ini.</td></tr>'}</tbody></table></div></section>
+    <section class="card"><h2>Rekap bulanan</h2><div class="tw"><table class="t"><thead><tr><th>Bulan</th>${th}</tr></thead><tbody>${keys(7).map(k=>`<tr><td class="nm">${new Date(k+'-01T00:00').toLocaleDateString('id-ID',{month:'long',year:'numeric'})}</td>${row(k,sum(mx(k+'-01',a),mn(k+'-31',b)))}</tr>`).join('')||'<tr><td colspan="6" class="empty">Tidak ada data pada rentang ini.</td></tr>'}</tbody></table></div></section>
+    <section class="card"><h2>10 barang dengan keuntungan kotor terbesar</h2><div class="tw"><table class="t"><thead><tr><th>Barang</th><th class="n">Terjual</th><th class="n">Penjualan</th><th class="n">Keuntungan kotor</th></tr></thead><tbody>${top.map(([n,o],i)=>`<tr><td class="nm">${i+1}. ${esc(n)}</td><td class="n" data-l="Terjual">${o.q}</td><td class="n" data-l="Penjualan">${rp(o.j)}</td><td class="n pos" data-l="Keuntungan kotor">${rp(o.l)}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">Belum ada penjualan pada rentang ini.</td></tr>'}</tbody></table></div></section>`};
+  $('#fa').onchange=$('#fb').onchange=draw;draw();
+})($('#main'));
+
+================================================================================
+FILE: public/login.css
+================================================================================
+/* Halaman login */
+.lgw{min-height:100vh;display:grid;place-items:center;background:var(--g9);padding:16px}
+.lgc{background:#fff;border-radius:12px;padding:32px;width:min(400px,100%);display:grid;gap:16px}
+.lgc .br{border-color:var(--ln);padding:0 0 16px;margin:0}.lgc .br small{color:var(--mu)}.lgc .mk{background:var(--g9);color:#fff}
+.pw{position:relative}.pw .btn{position:absolute;right:2px;top:2px;min-height:40px}.pw input{padding-right:110px}
+
+================================================================================
+FILE: public/login.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Masuk — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="login.css">
+</head>
+<body>
+<div class="lgw"><form class="lgc" id="lf" novalidate>
+<div class="br"><div class="mk"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9l1-5h14l1 5M4 9v11h16V9M4 9c0 2 3 2 4 0 1 2 3 2 4 0 1 2 3 2 4 0 1 2 4 2 4 0M10 20v-5h4v5"/></svg></div><div><b>WarungDB</b><small>Manajemen warung</small></div></div>
+<h1>Masuk</h1>
+<label class="f">Nama pengguna<input id="u" autocomplete="username"></label>
+<label class="f">Kata sandi<span class="pw"><input id="pw" type="password" autocomplete="current-password"><button type="button" class="btn g" id="tg" aria-pressed="false">Tampilkan</button></span></label>
+<p class="err" id="le" role="alert"></p>
+<button class="btn p l" id="lb">Masuk</button>
+<p class="mu" style="font-size:14px">Demo: isi nama pengguna dan kata sandi apa saja.</p>
+</form></div>
+<div id="ts" aria-live="polite"></div>
+<script src="login.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/login.js
+================================================================================
+'use strict';
+// Simulasi login: tidak ada permintaan ke server. Isian apa saja diterima.
+const $=s=>document.querySelector(s);
+$('#tg').onclick=e=>{const i=$('#pw'),sh=i.type==='password';i.type=sh?'text':'password';e.target.textContent=sh?'Sembunyikan':'Tampilkan';e.target.setAttribute('aria-pressed',sh)};
+$('#lf').onsubmit=e=>{e.preventDefault();const u=$('#u'),p=$('#pw');u.removeAttribute('aria-invalid');p.removeAttribute('aria-invalid');
+  if(!u.value.trim()||!p.value){const b=u.value.trim()?p:u;$('#le').textContent='Isi nama pengguna dan kata sandi terlebih dahulu.';b.setAttribute('aria-invalid','true');b.focus();return}
+  $('#le').textContent='';$('#lb').classList.add('load');$('#lb').textContent='Memeriksa…';setTimeout(()=>{location.href='dashboard.html'},600)};
+$('#u').focus();
+
+================================================================================
+FILE: public/navigation.js
+================================================================================
+'use strict';
+/* WarungDB prototype — all data is in-memory and simulated. No network requests are made. */
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const rp=n=>(n<0?'-':'')+'Rp\u00a0'+Math.abs(+n).toLocaleString('id-ID',{maximumFractionDigits:2});
+const iso=o=>{const d=new Date();d.setDate(d.getDate()+o);return d.toLocaleDateString('sv-SE')};
+const fd=s=>new Date(s+'T00:00').toLocaleDateString('id-ID',{day:'numeric',month:'short',year:'numeric'});
+const IC={book:'M4 5a2 2 0 012-2h6v18H6a2 2 0 01-2-2zM12 3h6a2 2 0 012 2v14a2 2 0 01-2 2h-6',cart:'M3 4h3l2 11h10l2-8H7M10 20h.01M17 20h.01',wallet:'M3 7h17v13H3zM3 7l3-3h11v3M16 13h2',box:'M12 3l9 4.5v9L12 21l-9-4.5v-9zM3 7.5l9 4.5 9-4.5M12 12v9',download:'M12 3v12m-5-5l5 5 5-5M4 20h16',alert:'M12 3l10 18H2zM12 10v4M12 17.5h.01',check:'M5 4h14v17H5zM9 4v3h6V4M9 13l2 2 4-4',list:'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',clock:'M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2',chart:'M4 20V4M4 20h16M8 16v-5M13 16V8M18 16v-3',db:'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',out:'M9 4H5v16h4M16 8l4 4-4 4M20 12H9',menu:'M4 6h16M4 12h16M4 18h16',plus:'M12 5v14M5 12h14',search:'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4',x:'M6 6l12 12M18 6L6 18',store:'M4 9l1-5h14l1 5M4 9v11h16V9M4 9c0 2 3 2 4 0 1 2 3 2 4 0 1 2 3 2 4 0 1 2 4 2 4 0M10 20v-5h4v5'};
+const ic=n=>`<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${IC[n]}"/></svg>`;
+
+/* ---------- sample data ---------- */
+const S={p:[],tx:[],ex:[],log:[],id:1};
+[['Beras Premium 5kg',58000,64000,12,5],['Minyak Goreng 1L',15500,17500,9,6],['Gula Pasir 1kg',14000,16000,4,6],['Telur Ayam 1kg',26000,29000,0,5],['Mie Instan Goreng',2800,3500,40,20],['Kopi Sachet',1200,2000,3,15],['Teh Celup 25s',6500,8000,14,5],['Sabun Mandi',3200,4500,18,8],['Detergen 800g',17000,20000,6,5],['Air Mineral 600ml',2200,3500,0,24],['Galon Isi Ulang',20000,23000,9,5],['Rokok Filter 12',24000,27000,15,10],['Kecap Manis 275ml',9500,12000,7,5],['Garam Halus',3000,4500,22,6]]
+  .forEach(a=>S.p.push({id:S.id++,n:a[0],b:a[1],j:a[2],s:a[3],m:a[4]}));
+const KEY='warungdb-demo';
+const save=()=>{try{sessionStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
+const prod=id=>S.p.find(p=>p.id===id);
+function addTx(type,note,items,off=0,seed=false){
+  const t={id:S.tx.length+1,d:iso(off),type,note,items:items.map(r=>{const p=prod(r.id);return{id:p.id,n:p.n,q:r.q,pr:r.pr,c:p.b}}),total:0,laba:0};
+  t.items.forEach(r=>{
+    const p=prod(r.id);t.total+=r.q*r.pr;if(type==='jual')t.laba+=r.q*(r.pr-r.c);
+    if(!seed){if(type==='jual')p.s-=r.q;else{p.b=Math.round((p.s*p.b+r.q*r.pr)/(p.s+r.q)*100)/100;p.s+=r.q}}
+    S.log.push({d:t.d,n:p.n,k:type,q:type==='jual'?-r.q:r.q,note});
+  });
+  S.tx.push(t);if(!seed)save();return t;
+}
+[[-33,'beli','',[[2,12,15500]]],[-32,'jual','',[[1,2,64000]]],[-14,'jual','',[[12,3,27000],[9,2,20000]]],[-9,'beli','Pasar induk',[[5,48,2800],[10,48,2200]]],[-5,'jual','',[[4,6,29000]]],[-3,'jual','',[[11,2,23000],[8,4,4500]]],[-1,'beli','Pasar induk',[[1,6,58000]]],[-1,'jual','',[[3,3,16000],[6,10,2000]]],[0,'jual','Bu Ani',[[2,2,17500],[14,1,4500]]],[0,'jual','',[[1,1,64000],[5,5,3500]]]]
+  .forEach(a=>addTx(a[1],a[2],a[3].map(x=>({id:x[0],q:x[1],pr:x[2]})),a[0],true));
+[[0,'Listrik',150000,'Token listrik'],[0,'Kebersihan',15000,''],[-2,'Transportasi',25000,'Ongkos ke pasar'],[-6,'Perawatan',60000,'Servis kulkas'],[-35,'Perlengkapan',45000,'Kantong plastik']]
+  .forEach(a=>S.ex.push({d:iso(a[0]),c:a[1],a:a[2],note:a[3]}));
+try{const sv=sessionStorage.getItem(KEY);if(sv)Object.assign(S,JSON.parse(sv))}catch(e){}
+const CAT=['Listrik','Transportasi','Kebersihan','Perlengkapan','Perawatan','Lainnya'];
+const sum=(a,b)=>{const r={beli:0,jual:0,lk:0,ex:0,n:0};S.tx.forEach(t=>{if(t.d>=a&&t.d<=b){r.n++;if(t.type==='jual'){r.jual+=t.total;r.lk+=t.laba}else r.beli+=t.total}});S.ex.forEach(e=>{if(e.d>=a&&e.d<=b)r.ex+=e.a});r.ln=r.lk-r.ex;return r};
+const stt=p=>p.s<=0?'habis':p.s<=p.m?'rendah':'aman';
+const bd=p=>{const k=stt(p);return`<span class="bd ${k}"><i></i>${{aman:'Aman',rendah:'Stok rendah',habis:'Habis'}[k]}</span>`};
+const low=()=>S.p.filter(p=>p.s<=p.m);
+
+/* ---------- shared UI ---------- */
+const toast=(m,k='ok')=>{const e=document.createElement('div');e.className='toast '+k;e.textContent=m;$('#ts').append(e);setTimeout(()=>{e.classList.add('out');setTimeout(()=>e.remove(),220)},4200)};
+const dlg=$('#dlg');dlg.addEventListener('click',e=>{if(e.target===dlg)dlg.close()});
+function ask(title,body,label,cb,danger){
+  dlg.innerHTML=`<form method="dialog" class="dc"><h2>${title}</h2><p>${body}</p><div class="da"><button class="btn s" value="x">Batal</button><button class="btn ${danger?'d':'p'}" value="ok" autofocus>${label}</button></div></form>`;
+  dlg.returnValue='';dlg.onclose=()=>{if(dlg.returnValue==='ok')cb()};dlg.showModal();
+}
+const ph=(t,s,a='')=>`<div class="ph"><div><h1 tabindex="-1">${t}</h1><p>${s}</p></div><div>${a}</div></div>`;
+const stat=(l,v,i,c='')=>`<div class="stat ${c}"><div class="sl">${ic(i)}${l}</div><div class="sv">${v}</div></div>`;
+const dr=(a,b)=>`<div class="tool"><label class="f">Dari tanggal<input type="date" id="${a}" value="${iso(-30)}"></label><label class="f">Sampai tanggal<input type="date" id="${b}" value="${iso(0)}"></label></div><p class="err" id="de" role="alert"></p>`;
+const inv=(el,b)=>b?el.setAttribute('aria-invalid','true'):el.removeAttribute('aria-invalid');
+
+
+/* ---------- shared cart (dipakai penjualan.js dan stok-masuk.js) ---------- */
+function cartPage(m,J){
+  const cart=[];let q='';
+  m.innerHTML=ph(J?'Penjualan / Kasir':'Stok Masuk',J?'Catat barang yang terjual. Stok berkurang otomatis setelah disimpan.':'Catat barang yang dibeli dari pemasok. Stok bertambah setelah disimpan.')
+   +`<div class="split"><section class="card"><h2>1. Pilih barang</h2><span class="inw">${ic('search')}<input id="q" type="search" placeholder="Cari nama barang" autocomplete="off" aria-label="Cari nama barang"></span><div class="plist" id="pl"></div></section><section class="card cart"><h2>2. ${J?'Keranjang penjualan':'Barang yang masuk'}</h2><div id="cl"></div><label class="f">Catatan (opsional)<input id="nt" maxlength="120" placeholder="${J?'Contoh: Bu Ani':'Contoh: Pasar Induk'}"></label><div class="sum" id="sm"></div><button class="btn p l" id="ok"></button></section></div>`;
+  const pl=()=>{$('#pl').innerHTML=S.p.filter(p=>p.n.toLowerCase().includes(q.toLowerCase())).map(p=>`<button class="pi" data-id="${p.id}" ${J&&p.s<=0?'disabled':''}><span><b>${esc(p.n)}</b><small>Stok ${p.s} · ${J?rp(p.j):'beli '+rp(p.b)}</small></span>${J&&p.s<=0?'<span class="bd habis"><i></i>Habis</span>':ic('plus')}</button>`).join('')||'<p class="empty">Barang tidak ditemukan.</p>'};
+  const rows=()=>{$('#cl').innerHTML=cart.map((r,i)=>{const p=prod(r.id);return`<div class="cr" data-i="${i}" id="cr${r.id}"><div class="cn"><b>${esc(p.n)}</b><small>Stok sekarang: ${p.s}</small></div><div class="qt"><button class="btn s" data-a="-" aria-label="Kurangi jumlah">−</button><input type="number" min="1" step="1" inputmode="numeric" data-f="q" value="${r.q}" aria-label="Jumlah ${esc(p.n)}"><button class="btn s" data-a="+" aria-label="Tambah jumlah">+</button></div>${J?`<div class="pr">${rp(p.j)}<br><span class="mu">per unit</span></div>`:`<label class="pr">Harga beli<input type="number" min="0" step="any" inputmode="decimal" data-f="pr" value="${r.pr}"></label>`}<div class="st" data-st></div><button class="btn g ic" data-a="x" aria-label="Hapus ${esc(p.n)}">${ic('x')}</button><div class="err" data-er role="alert"></div></div>`}).join('')||`<p class="empty">Belum ada barang. Pilih barang dari daftar di sebelah ${innerWidth<=1000?'atas':'kiri'}.</p>`;upd()};
+  const upd=()=>{let tot=0,lb=0,bad=false;
+    cart.forEach((r,i)=>{const p=prod(r.id),el=$(`[data-i="${i}"]`);let e='';
+      if(!(r.q>=1)||!Number.isInteger(r.q))e='Jumlah minimal 1 dan harus bilangan bulat.';
+      else if(J&&r.q>p.s)e=`Stok ${esc(p.n)} hanya ${p.s}. Kurangi jumlahnya.`;
+      else if(!J&&!(r.pr>=0))e='Harga beli tidak boleh kosong atau negatif.';
+      el.querySelector('[data-er]').textContent=e;inv(el.querySelector('[data-f=q]'),!!e);
+      if(e)bad=true;const pr=J?p.j:r.pr,sub=(r.q||0)*(pr||0);el.querySelector('[data-st]').textContent='Subtotal '+rp(sub);tot+=sub;if(J)lb+=(r.q||0)*(p.j-p.b)});
+    $('#sm').innerHTML=`<div><span>Jumlah barang</span><b>${cart.length} jenis</b></div>${J?`<div><span>Perkiraan keuntungan kotor</span><b>${rp(lb)}</b></div>`:''}<div class="big"><span>Total</span><span>${rp(tot)}</span></div>`;
+    $('#ok').disabled=!cart.length||bad;$('#ok').textContent=J?'Simpan penjualan':'Simpan stok masuk'};
+  pl();rows();
+  $('#q').oninput=e=>{q=e.target.value;pl()};
+  $('#pl').onclick=e=>{const b=e.target.closest('.pi');if(!b)return;const id=+b.dataset.id,p=prod(id),ex=cart.find(r=>r.id===id);
+    if(ex){const el=$('#cr'+id);el.classList.remove('flash');void el.offsetWidth;el.classList.add('flash');toast(`${p.n} sudah ada di daftar. Ubah jumlahnya di sana.`,'err');return}
+    cart.push({id,q:1,pr:p.b});rows()};
+  $('#cl').oninput=e=>{const i=+e.target.closest('.cr').dataset.i,f=e.target.dataset.f;if(f)cart[i][f]=e.target.value===''?NaN:+e.target.value;upd()};
+  $('#cl').onclick=e=>{const b=e.target.closest('button');if(!b)return;const i=+b.closest('.cr').dataset.i,r=cart[i],a=b.dataset.a;
+    if(a==='x')cart.splice(i,1);else if(a==='+')r.q=(r.q||0)+1;else r.q=Math.max(1,(r.q||1)-1);rows()};
+  $('#ok').onclick=()=>{const b=$('#ok');b.classList.add('load');setTimeout(()=>{b.classList.remove('load');
+    const t=addTx(J?'jual':'beli',$('#nt').value.trim(),cart.map(r=>({id:r.id,q:r.q,pr:J?prod(r.id).j:r.pr})));
+    toast(J?`Penjualan tersimpan: ${rp(t.total)}, keuntungan kotor ${rp(t.laba)}. (simulasi)`:`Stok masuk tersimpan: ${rp(t.total)}. Harga beli rata-rata diperbarui. (simulasi)`);
+    cart.length=0;$('#nt').value='';pl();rows();renderNav()},450)};
+}
+
+/* ---------- sidebar navigation ---------- */
+const NAV=[['Harian',[['dashboard','Buku Kas','book','dashboard.html'],['kasir','Penjualan / Kasir','cart','penjualan.html'],['pengeluaran','Pengeluaran','wallet','pengeluaran.html']]],['Stok',[['barang','Data Barang','box','index.html'],['masuk','Stok Masuk','download','stok-masuk.html'],['restok','Perlu Restok','alert','stok-menipis.html'],['opname','Stok Opname','check','stok-opname.html'],['rstok','Riwayat Stok','list','riwayat-stok.html']]],['Laporan',[['riwayat','Riwayat Transaksi','clock','riwayat.html'],['laporan','Laporan Keuangan','chart','laporan-keuangan.html'],['backup','Backup Data','db','backup.html']]]];
+function renderNav(){
+  const sb=$('#sb');if(!sb)return;const cur=document.body.dataset.page,n=low().length;
+  sb.innerHTML=`<div class="br"><div class="mk">${ic('store')}</div><div><b>WarungDB</b><small>Manajemen warung</small></div></div>`+NAV.map(g=>`<h3>${g[0]}</h3>`+g[1].map(([k,t,i,f])=>`<a href="${f}" class="${k===cur?'on':''}" ${k===cur?'aria-current="page"':''}>${ic(i)}${t}${k==='restok'&&n?`<span class="bg" aria-label="${n} barang">${n}</span>`:''}</a>`).join('')).join('')+`<a href="login.html" class="out">${ic('out')}Keluar</a>`;
+}
+renderNav();
+$('#mb')?.addEventListener('click',()=>$('#sb').classList.toggle('open'));
+$('#rst')?.addEventListener('click',()=>{try{sessionStorage.removeItem(KEY)}catch(e){}location.reload()});
+addEventListener('load',()=>$('h1')?.focus({preventScroll:true}));
+
+================================================================================
+FILE: public/pengeluaran.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pengeluaran Operasional — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="pengeluaran">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="pengeluaran.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/pengeluaran.js
+================================================================================
+'use strict';
+(m=>{
+  m.innerHTML=ph('Pengeluaran Operasional','Catat biaya toko di luar pembelian barang dagangan.')
+   +`<div class="stats" id="es"></div><div class="split"><section class="card"><h2>Catat pengeluaran</h2><form id="ef" novalidate style="display:grid;gap:16px"><fieldset style="border:0;padding:0;margin:0"><legend class="f" style="margin-bottom:8px">Jenis pengeluaran</legend><div class="chips">${CAT.map(c=>`<label class="chip"><input type="radio" name="c" value="${c}"><span>${c}</span></label>`).join('')}</div></fieldset><label class="f">Jumlah (Rp)<input name="a" type="number" min="1" step="any" inputmode="decimal"></label><label class="f">Catatan (opsional)<input name="t" maxlength="120" placeholder="Contoh: token listrik bulan ini"></label><p class="err" id="ee" role="alert"></p><button class="btn p l">Simpan pengeluaran</button></form></section><section class="card"><h2>Riwayat pengeluaran</h2><div class="tw"><table class="t"><thead><tr><th>Tanggal</th><th>Jenis</th><th>Catatan</th><th class="n">Jumlah</th></tr></thead><tbody id="eb"></tbody></table></div></section></div>`;
+  const draw=()=>{$('#es').innerHTML=stat('Total pengeluaran',rp(S.ex.reduce((a,e)=>a+e.a,0)),'wallet')+stat('Jumlah catatan',S.ex.length,'list');
+    $('#eb').innerHTML=[...S.ex].sort((a,b)=>b.d.localeCompare(a.d)).map(e=>`<tr><td data-l="Tanggal">${fd(e.d)}</td><td data-l="Jenis"><b>${e.c}</b></td><td data-l="Catatan">${esc(e.note)||'—'}</td><td class="n" data-l="Jumlah">${rp(e.a)}</td></tr>`).join('')};
+  $('#ef').onsubmit=e=>{e.preventDefault();const f=e.target,d=Object.fromEntries(new FormData(f)),a=f.querySelector('[name=a]');a.removeAttribute('aria-invalid');
+    if(!d.c){$('#ee').textContent='Pilih jenis pengeluaran terlebih dahulu.';return}
+    if(!(+d.a>0)){a.setAttribute('aria-invalid',true);$('#ee').textContent='Isi jumlah pengeluaran lebih dari nol.';a.focus();return}
+    $('#ee').textContent='';S.ex.push({d:iso(0),c:d.c,a:+d.a,note:d.t.trim()});save();f.reset();draw();toast(`Pengeluaran ${d.c} sebesar ${rp(+d.a)} tersimpan. (simulasi)`)};
+  draw();
+})($('#main'));
+
+================================================================================
+FILE: public/penjualan.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Penjualan / Kasir — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="kasir">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="penjualan.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/penjualan.js
+================================================================================
+'use strict';
+cartPage($('#main'),true);
+
+================================================================================
+FILE: public/riwayat.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Riwayat Transaksi — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="riwayat">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="riwayat.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/riwayat.js
+================================================================================
+'use strict';
+(m=>{
+  const r=[...S.tx].sort((a,b)=>b.d.localeCompare(a.d)||b.id-a.id);
+  m.innerHTML=ph('Riwayat Transaksi','Daftar semua penjualan dan pembelian barang. Hanya untuk dilihat.')
+   +(r.map((t,i)=>`<details class="tx" ${i<2?'open':''}><summary><span>${fd(t.d)}</span><span class="bd ${t.type}"><i></i>${t.type==='jual'?'Penjualan':'Pembelian'}</span><span class="mu">${esc(t.note)||'Tanpa catatan'}</span><b>${rp(t.total)}</b><span class="${t.type==='jual'?'pos':'mu'}">${t.type==='jual'?'Laba '+rp(t.laba):'—'}</span></summary><div class="tw"><table class="t"><thead><tr><th>Barang</th><th class="n">Jumlah</th><th class="n">Harga satuan</th><th class="n">Subtotal</th>${t.type==='jual'?'<th class="n">Keuntungan kotor</th>':''}</tr></thead><tbody>${t.items.map(x=>`<tr><td class="nm">${esc(x.n)}</td><td class="n" data-l="Jumlah">${x.q}</td><td class="n" data-l="Harga satuan">${rp(x.pr)}</td><td class="n" data-l="Subtotal">${rp(x.q*x.pr)}</td>${t.type==='jual'?`<td class="n" data-l="Keuntungan">${rp(x.q*(x.pr-x.c))}</td>`:''}</tr>`).join('')}</tbody></table></div></details>`).join('')||'<div class="card empty">Belum ada transaksi.</div>');
+})($('#main'));
+
+================================================================================
+FILE: public/riwayat-stok.css
+================================================================================
+/* Riwayat stok: daftar panjang (sampai 500 baris) di-scroll, judul kolom tetap terlihat */
+.tw{max-height:70vh;overflow:auto}
+.t thead th{position:sticky;top:0;z-index:1}
+
+================================================================================
+FILE: public/riwayat-stok.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Riwayat Stok — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="riwayat-stok.css">
+</head>
+<body data-page="rstok">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="riwayat-stok.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/riwayat-stok.js
+================================================================================
+'use strict';
+(m=>{
+  m.innerHTML=ph('Riwayat Stok','Catatan setiap perubahan stok: pembelian, penjualan, dan stok opname.')+`<section class="card">${dr('fa','fb')}<p class="cnt" id="ct" aria-live="polite"></p><div class="tw"><table class="t"><thead><tr><th>Tanggal</th><th>Barang</th><th>Jenis</th><th class="n">Perubahan</th><th>Keterangan</th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  const draw=()=>{const a=$('#fa').value,b=$('#fb').value;if(!a||!b||a>b){$('#de').textContent='Tanggal awal harus sebelum atau sama dengan tanggal akhir.';return}$('#de').textContent='';
+    const all=[...S.log].reverse().filter(x=>x.d>=a&&x.d<=b).sort((x,y)=>y.d.localeCompare(x.d)),r=all.slice(0,500);
+    $('#ct').textContent=`Menampilkan ${r.length} catatan${all.length>500?' terbaru (maksimum 500)':''}`;
+    $('#tb').innerHTML=r.map(x=>`<tr><td data-l="Tanggal">${fd(x.d)}</td><td class="nm">${esc(x.n)}</td><td data-l="Jenis"><span class="bd ${x.k}"><i></i>${{beli:'Pembelian',jual:'Penjualan',opname:'Stok opname'}[x.k]}</span></td><td class="n" data-l="Perubahan"><b class="${x.q>0?'pos':x.q<0?'min':'mu'}">${x.q>0?'+':x.q<0?'−':''}${Math.abs(x.q)}</b></td><td data-l="Keterangan">${esc(x.note)||'—'}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">Tidak ada perubahan stok pada rentang ini.</td></tr>'};
+  $('#fa').onchange=$('#fb').onchange=draw;draw();
+})($('#main'));
+
+================================================================================
+FILE: public/stok-masuk.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stok Masuk — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="masuk">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="stok-masuk.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/stok-masuk.js
+================================================================================
+'use strict';
+cartPage($('#main'),false);
+
+================================================================================
+FILE: public/stok-menipis.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Perlu Restok — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="restok">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="stok-menipis.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/stok-menipis.js
+================================================================================
+'use strict';
+(m=>{
+  const r=low().sort((a,b)=>a.s-b.s),sg=p=>p.m*2-p.s,es=r.reduce((a,p)=>a+sg(p)*p.b,0);
+  m.innerHTML=ph('Perlu Restok','Barang yang stoknya sudah mencapai batas minimum.',r.length?`<a class="btn p" href="stok-masuk.html">${ic('download')}Catat stok masuk</a>`:'')
+   +`<div class="stats">${stat('Barang perlu restok',r.length,'alert')}${stat('Barang habis',r.filter(p=>p.s<=0).length,'box',r.some(p=>p.s<=0)?'warn':'')}${stat('Perkiraan modal restok',rp(es),'wallet')}</div>`
+   +(r.length?`<div class="tw"><table class="t"><thead><tr><th>Nama</th><th class="n">Stok</th><th class="n">Stok minimum</th><th class="n">Saran beli</th><th class="n">Perkiraan modal</th><th>Status stok</th></tr></thead><tbody>${r.map(p=>`<tr class="${p.s<=0?'lo':'mid'}"><td class="nm">${esc(p.n)}</td><td class="n" data-l="Stok">${p.s}</td><td class="n" data-l="Stok minimum">${p.m}</td><td class="n" data-l="Saran beli"><b>${sg(p)}</b></td><td class="n" data-l="Perkiraan modal">${rp(sg(p)*p.b)}</td><td data-l="Status">${bd(p)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="card empty"><b>Semua stok aman.</b><br>Tidak ada barang yang perlu dibeli saat ini.</div>`);
+})($('#main'));
+
+================================================================================
+FILE: public/stok-opname.css
+================================================================================
+/* Stok opname */
+.diff{font-weight:700;font-variant-numeric:tabular-nums}
+.t input[type=number]{max-width:110px;text-align:right}
+
+================================================================================
+FILE: public/stok-opname.html
+================================================================================
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stok Opname — WarungDB</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="stok-opname.css">
+</head>
+<body data-page="opname">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<div class="demo">Mode demo: data hanya simulasi dan hilang saat tab ditutup.<button type="button" class="lnk" id="rst">Kembalikan data awal</button></div>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="stok-opname.js"></script>
+</body>
+</html>
+
+================================================================================
+FILE: public/stok-opname.js
+================================================================================
+'use strict';
+(m=>{
+  const cnt={};let q='';
+  m.innerHTML=ph('Stok Opname','Hitung stok di rak, lalu isi jumlah sebenarnya. Kosongkan barang yang tidak dihitung.')
+   +`<section class="card"><div class="tool"><label class="f grow">Cari nama barang<span class="inw">${ic('search')}<input id="q" type="search" placeholder="Cari nama barang" autocomplete="off"></span></label><button class="btn p" id="ok"></button></div><p class="err" id="oe" role="alert"></p><div class="tw" style="margin-top:16px"><table class="t"><thead><tr><th>Nama</th><th class="n">Stok di sistem</th><th class="n">Stok fisik</th><th class="n">Selisih</th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  const df=p=>{const v=cnt[p.id];return v===undefined||v===''?null:+v-p.s};
+  const dtxt=(d,v)=>d===null?'':isNaN(d)||+v<0||!Number.isInteger(+v)?'<span class="min">Tidak valid</span>':d===0?'<span class="mu">Sama</span>':d>0?`<span class="pos">+${d}</span>`:`<span class="min">−${-d}</span>`;
+  const sum2=()=>{const e=S.p.filter(p=>cnt[p.id]!==undefined&&cnt[p.id]!==''),bad=e.some(p=>!(+cnt[p.id]>=0)||!Number.isInteger(+cnt[p.id]));
+    $('#ok').disabled=!e.length||bad;$('#ok').textContent=e.length?`Konfirmasi stok opname (${e.length} barang)`:'Konfirmasi stok opname';$('#oe').textContent=bad?'Ada jumlah yang tidak valid. Isi bilangan bulat 0 atau lebih.':'';return e};
+  const draw=()=>{$('#tb').innerHTML=S.p.filter(p=>p.n.toLowerCase().includes(q.toLowerCase())).map(p=>`<tr><td class="nm">${esc(p.n)}</td><td class="n" data-l="Stok di sistem">${p.s}</td><td class="n" data-l="Stok fisik"><input type="number" min="0" step="1" inputmode="numeric" data-id="${p.id}" value="${cnt[p.id]??''}" aria-label="Stok fisik ${esc(p.n)}"></td><td class="n diff" data-l="Selisih" id="d${p.id}">${dtxt(df(p),cnt[p.id])}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">Barang tidak ditemukan.</td></tr>';sum2()};
+  $('#q').oninput=e=>{q=e.target.value;draw()};
+  $('#tb').oninput=e=>{const id=+e.target.dataset.id,p=prod(id);cnt[id]=e.target.value;inv(e.target,!(e.target.value===''||(+e.target.value>=0&&Number.isInteger(+e.target.value))));$('#d'+id).innerHTML=dtxt(df(p),cnt[id]);sum2()};
+  $('#ok').onclick=()=>{const e=sum2(),ch=e.filter(p=>+cnt[p.id]!==p.s).length;
+    ask('Ganti stok sistem dengan hasil hitungan?',`Stok sistem untuk <b>${e.length} barang</b> akan diganti dengan jumlah fisik yang Anda isi (${ch} barang berubah). Barang yang dikosongkan tidak berubah.`,'Ya, konfirmasi',()=>{
+      e.forEach(p=>{const n=+cnt[p.id];S.log.push({d:iso(0),n:p.n,k:'opname',q:n-p.s,note:`Stok opname: ${p.s} → ${n}`});p.s=n;delete cnt[p.id]});save();
+      draw();renderNav();toast(`Stok opname dikonfirmasi: ${e.length} barang diperbarui. (simulasi)`)})};
+  draw();
+})($('#main'));
+
+================================================================================
+FILE: public/style.css
+================================================================================
+/* WarungDB prototype — design tokens + components */
+:root{
+  --g9:#12382A;--g7:#1F6B45;--g6:#2A8157;--g1:#E4F1E9;
+  --bg:#F4F4EF;--sf:#fff;--ink:#18211C;--mu:#586159;--ln:#D9DBD2;--th:#EDEFE8;
+  --rd:#A3372B;--rdb:#FBE8E5;--am:#7A5200;--amb:#FFF0CC;--ok:#1B6B43;--okb:#E1F2E8;
+  --r:8px;--sh:0 1px 2px rgba(20,40,30,.08);
+  --fs:"Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",sans-serif;
+  /* spacing scale: 4 8 12 16 24 32 · type scale: 13 14 16 20 26 */
+}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 var(--fs);background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:26px;line-height:1.25}h2{font-size:18px}
+.skip{position:absolute;left:-999px}.skip:focus{left:8px;top:8px;background:#fff;padding:8px;z-index:99}
+:focus-visible{outline:3px solid var(--g6);outline-offset:2px}
+.sb :focus-visible{outline-color:#FFD27A}
+.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.app{display:grid;grid-template-columns:264px minmax(0,1fr);min-height:100vh}
+.sb{background:var(--g9);color:#fff;position:sticky;top:0;height:100vh;overflow:auto;padding:16px 12px;display:flex;flex-direction:column;gap:2px}
+.br{display:flex;align-items:center;gap:12px;padding:4px 8px 16px;border-bottom:1px solid rgba(255,255,255,.14);margin-bottom:8px}
+.mk{width:40px;height:40px;border-radius:10px;background:var(--g1);color:var(--g9);display:grid;place-items:center}
+.br b{font-size:18px;display:block;line-height:1.2}.br small{color:#A9C7B6;font-size:13px}
+.sb h3{font-size:13px;font-weight:600;color:#9CC0AB;margin:16px 12px 4px}
+.sb a{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:var(--r);color:#D5E6DB;text-decoration:none;font-size:15.5px;transition:background .15s}
+.sb a:hover{background:rgba(255,255,255,.1)}
+.sb a.on{background:#fff;color:var(--g9);font-weight:600}
+.sb a.out{margin-top:auto;border-top:1px solid rgba(255,255,255,.14);border-radius:0;padding-top:16px;color:#F3C9A8}
+.bg{margin-left:auto;background:var(--rd);color:#fff;font-size:13px;font-weight:700;border-radius:99px;padding:0 8px;min-width:24px;text-align:center}
+.tb{display:none;align-items:center;gap:12px;padding:8px 16px;background:var(--g9);color:#fff;position:sticky;top:0;z-index:20}
+.demo{background:var(--amb);color:var(--am);font-size:14px;padding:6px 36px;border-bottom:1px solid #EBD79B}
+main{padding:28px 36px 56px;max-width:1240px;animation:fade .18s ease-out}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}}
+.ph{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:24px;flex-wrap:wrap}
+.ph p{color:var(--mu);margin-top:4px}
+.card{background:var(--sf);border:1px solid var(--ln);border-radius:var(--r);box-shadow:var(--sh);padding:20px;margin-bottom:24px}
+.card>h2{margin-bottom:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:24px}
+.stat{background:var(--sf);border:1px solid var(--ln);border-radius:var(--r);padding:16px 20px;box-shadow:var(--sh)}
+.sl{display:flex;gap:8px;align-items:center;color:var(--mu);font-size:14px}
+.sv{font-size:26px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+.stat.warn .sv{color:var(--rd)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.kv>div{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid var(--ln)}
+.kv dt{color:var(--mu)}.kv dd{font-weight:600;font-variant-numeric:tabular-nums}
+.kv .tot{border:0;background:var(--g1);margin:12px -8px -8px;padding:12px 8px;border-radius:var(--r)}
+.kv .tot dt{color:var(--g9);font-weight:700}.kv .tot dd{font-size:22px;color:var(--g9)}.neg{color:var(--rd)!important}
+.alert{display:flex;gap:12px;align-items:center;background:var(--amb);color:var(--am);border:1px solid #EBD79B;border-radius:var(--r);padding:12px 16px;margin-bottom:24px;text-decoration:none}
+.alert:hover{background:#FFE8B0}
+/* buttons */
+.btn{font:inherit;font-weight:600;min-height:44px;padding:0 18px;border-radius:var(--r);border:1px solid transparent;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:background .15s,border-color .15s,transform .05s;text-decoration:none}
+.btn:active{transform:translateY(1px)}
+.btn.p{background:var(--g7);color:#fff}.btn.p:hover{background:var(--g9)}
+.btn.s{background:#fff;border-color:#9AA39B;color:var(--ink)}.btn.s:hover{background:var(--th)}
+.btn.dg{background:#fff;border-color:#D49B94;color:var(--rd)}.btn.dg:hover{background:var(--rdb)}
+.btn.d{background:var(--rd);color:#fff}.btn.d:hover{background:#862C22}
+.btn.g{background:none;color:var(--mu);padding:0 10px}.btn.g:hover{background:var(--th)}
+.btn.ic{padding:0;width:44px}.btn.l{min-height:52px;font-size:17px;width:100%}
+.btn:disabled{opacity:.45;cursor:not-allowed}.btn.load{pointer-events:none;opacity:.8}
+.btn.load::before{content:"";width:16px;height:16px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* forms */
+.f{display:grid;gap:4px;font-weight:600;font-size:14.5px;align-content:start}
+.f small{font-weight:400;color:var(--mu);font-size:13px}
+input,select{font:inherit;font-weight:400;min-height:44px;padding:0 12px;border:1px solid #8F998F;border-radius:var(--r);background:#fff;color:var(--ink);width:100%;transition:border-color .15s,box-shadow .15s}
+input:hover,select:hover{border-color:var(--g7)}
+input:focus,select:focus{outline:none;border-color:var(--g7);box-shadow:0 0 0 3px rgba(42,129,87,.25)}
+input[aria-invalid=true]{border-color:var(--rd);background:var(--rdb)}
+.err{color:var(--rd);font-size:14px;font-weight:600;min-height:0}
+.inw{position:relative}.inw .i{position:absolute;left:12px;top:12px;color:var(--mu)}.inw input{padding-left:40px}
+.tool{display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap}.grow{flex:1;min-width:220px}.tool select{min-width:210px}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.seg{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 8px}
+.seg button{font:inherit;font-weight:600;min-height:40px;padding:0 14px;border-radius:99px;border:1px solid #9AA39B;background:#fff;cursor:pointer;transition:background .15s}
+.seg button:hover{background:var(--th)}.seg button[aria-pressed=true]{background:var(--g7);border-color:var(--g7);color:#fff}
+.cnt{color:var(--mu);font-size:14px;margin:8px 0}
+.chips{display:flex;flex-wrap:wrap;gap:8px}.chip input{position:absolute;opacity:0;width:1px;min-height:0}
+.chip span{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border:1px solid #9AA39B;border-radius:99px;font-weight:600;cursor:pointer;background:#fff;transition:background .15s}
+.chip span:hover{background:var(--th)}.chip input:checked+span{background:var(--g7);color:#fff;border-color:var(--g7)}
+.chip input:focus-visible+span{outline:3px solid var(--g6);outline-offset:2px}
+/* tables */
+.tw{overflow-x:auto;border:1px solid var(--ln);border-radius:var(--r)}
+.t{width:100%;border-collapse:collapse;background:#fff}
+.t th{background:var(--th);text-align:left;font-size:14px;font-weight:600;color:var(--mu);padding:10px 14px;white-space:nowrap}
+.t td{padding:12px 14px;border-top:1px solid var(--ln);vertical-align:middle}
+.t tbody tr{transition:background .12s}.t tbody tr:hover{background:#F8F9F5}
+.t .n{text-align:right;font-variant-numeric:tabular-nums}.t td.nm{font-weight:600}
+.t tr.lo td:first-child{box-shadow:inset 4px 0 var(--rd)}.t tr.mid td:first-child{box-shadow:inset 4px 0 #D9A21B}
+.t .ac{display:flex;gap:8px;justify-content:flex-end}.t .ac .btn{min-height:36px;padding:0 12px}
+.t tfoot td{font-weight:700;background:var(--th)}
+.empty{text-align:center;color:var(--mu);padding:32px 16px}
+.bd{display:inline-flex;align-items:center;gap:6px;font-size:13.5px;font-weight:600;padding:2px 10px;border-radius:99px;white-space:nowrap}
+.bd i{width:8px;height:8px;border-radius:50%;background:currentColor}
+.bd.aman,.bd.jual{background:var(--okb);color:var(--ok)}.bd.rendah{background:var(--amb);color:var(--am)}
+.bd.habis{background:var(--rdb);color:var(--rd)}.bd.beli,.bd.opname{background:#E4E9F2;color:#2B4170}
+.pos{color:var(--ok);font-weight:600}.min{color:var(--rd);font-weight:600}
+/* cashier / purchase */
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:24px;align-items:start}
+.plist{display:grid;gap:8px;margin-top:12px;max-height:520px;overflow:auto;padding:2px}
+.pi{font:inherit;text-align:left;display:flex;justify-content:space-between;gap:12px;align-items:center;min-height:56px;padding:8px 14px;background:#fff;border:1px solid var(--ln);border-radius:var(--r);cursor:pointer;transition:border-color .15s,background .15s}
+.pi:hover:not(:disabled){border-color:var(--g7);background:var(--g1)}.pi:disabled{opacity:.55;cursor:not-allowed;background:var(--th)}
+.pi small{display:block;color:var(--mu)}
+.cart{position:sticky;top:16px}
+.cr{display:grid;grid-template-columns:1fr auto auto;gap:8px 12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--ln)}
+.cr.flash{animation:fl 1s}@keyframes fl{0%,60%{background:var(--amb)}}
+.cn small{display:block;color:var(--mu);font-size:13px}.qt{display:flex;gap:4px;align-items:center}.qt input{width:64px;text-align:center}
+.qt .btn{width:40px;min-height:44px}
+.pr{font-weight:600;font-variant-numeric:tabular-nums;text-align:right;font-size:14px}.pr input{width:120px;text-align:right;display:block}
+.st{font-weight:700;font-variant-numeric:tabular-nums;text-align:right;grid-column:1/3}.cr .err{grid-column:1/-1}
+.sum{margin:16px 0;padding:12px 16px;background:var(--g1);border-radius:var(--r)}
+.sum div{display:flex;justify-content:space-between}.sum .big{font-size:26px;font-weight:700;color:var(--g9)}
+.cart .f{margin-top:16px}
+/* dialog + toast */
+dialog{border:0;border-radius:12px;padding:0;box-shadow:0 12px 40px rgba(0,0,0,.28);width:min(480px,calc(100vw - 32px));color:var(--ink);animation:pop .16s ease-out}
+dialog::backdrop{background:rgba(18,56,42,.5)}@keyframes pop{from{opacity:0;transform:scale(.97)}}
+.dc{padding:24px;display:grid;gap:14px}.da{display:flex;gap:8px;justify-content:flex-end;margin-top:4px}
+#ts{position:fixed;right:16px;bottom:16px;display:grid;gap:8px;z-index:60;max-width:calc(100vw - 32px)}
+.toast{background:#18211C;color:#fff;padding:12px 16px;border-radius:var(--r);border-left:5px solid #5BC48B;animation:up .2s;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+.toast.err{border-color:#F08A7E;color:#fff;font-size:inherit}.toast.out{opacity:0;transition:opacity .2s}@keyframes up{from{opacity:0;transform:translateY(8px)}}
+details.tx{border:1px solid var(--ln);border-radius:var(--r);background:#fff;margin-bottom:12px;overflow:hidden}
+details.tx summary{display:grid;grid-template-columns:130px 110px 1fr auto auto;gap:16px;align-items:center;padding:14px 16px;cursor:pointer;list-style:none}
+details.tx summary::-webkit-details-marker{display:none}details.tx[open] summary{background:var(--th)}
+details.tx .tw{border:0;border-radius:0}.mu{color:var(--mu)}
+@media(max-width:1000px){.split,.two{grid-template-columns:1fr}.cart{position:static}}
+@media(max-width:900px){
+  .app{grid-template-columns:1fr}.tb{display:flex}
+  .sb{position:fixed;left:0;top:0;z-index:30;width:276px;transform:translateX(-102%);transition:transform .2s}.sb.open{transform:none}
+  main{padding:20px 16px 48px}.demo{padding:6px 16px}
+}
+@media(max-width:720px){
+  h1{font-size:23px}.g2{grid-template-columns:1fr}
+  .t thead{display:none}.t tr{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;padding:12px 14px;border-top:1px solid var(--ln)}
+  .t tbody tr:first-child{border-top:0}.t td{border:0;padding:0;display:flex;flex-direction:column;text-align:left}
+  .t td::before{content:attr(data-l);font-size:12.5px;color:var(--mu);font-weight:400}.t td.nm::before,.t td.ac::before{display:none}
+  .t td.nm,.t td.ac{grid-column:1/-1}.t .n{text-align:left}.t .ac{flex-direction:row;justify-content:flex-start}
+  .t tr.lo td:first-child{box-shadow:none}.t tr.lo{box-shadow:inset 4px 0 var(--rd)}
+  details.tx summary{grid-template-columns:1fr auto;gap:6px 12px}
+  .cr{grid-template-columns:1fr auto}.st{grid-column:1}
+}
+@media(prefers-reduced-motion:reduce){*,::before,::after{animation:none!important;transition:none!important}}
+
+.lnk{font:inherit;background:none;border:0;color:inherit;text-decoration:underline;cursor:pointer;padding:0 0 0 8px}
+
+================================================================================
+FILE: routes/backup.routes.js
+================================================================================
+"use strict";
+
+const BACKUP_FORMAT = "warungdb-json-backup";
+const BACKUP_VERSION = 1;
+const TABLES = ["barang", "transaksi", "detail_transaksi", "pengeluaran", "stok_opname_log"];
+const DELETE_ORDER = ["detail_transaksi", "stok_opname_log", "pengeluaran", "transaksi", "barang"];
+const RESTORE_ORDER = ["barang", "transaksi", "detail_transaksi", "pengeluaran", "stok_opname_log"];
+const MAX_ROWS = 50000;
+const MAX_BACKUP_BYTES = 4 * 1024 * 1024;
+
+function identifier(value) {
+    return '"' + String(value).replace(/"/g, '""') + '"';
+}
+
+function validateBackup(payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "File backup tidak memiliki format yang benar.";
+    if (payload.format !== BACKUP_FORMAT || payload.version !== BACKUP_VERSION) return "Format atau versi file backup tidak didukung.";
+    if (!payload.tables || typeof payload.tables !== "object" || Array.isArray(payload.tables)) return "Bagian tabel pada file backup tidak ditemukan.";
+    if (payload.tables.stok_opname_log === undefined) payload.tables.stok_opname_log = [];
+
+    let total = 0;
+    for (const table of TABLES) {
+        if (!Array.isArray(payload.tables[table])) return `Data tabel ${table} tidak valid atau tidak tersedia.`;
+        total += payload.tables[table].length;
+        if (payload.tables[table].some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+            return `Ada baris data yang tidak valid pada tabel ${table}.`;
+        }
+    }
+    if (total === 0) return "File backup tidak berisi data. Pemulihan dibatalkan untuk mencegah pengosongan database tanpa sengaja.";
+    if (total > MAX_ROWS) return `Jumlah baris melebihi batas pemulihan (${MAX_ROWS}).`;
+    return null;
+}
+
+async function ensureStockOpnameLogTable(db) {
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS stok_opname_log (
+            id_opname BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            id_barang INTEGER NOT NULL REFERENCES barang(id_barang) ON DELETE RESTRICT,
+            stok_sebelum INTEGER NOT NULL,
+            stok_fisik INTEGER NOT NULL,
+            selisih INTEGER NOT NULL,
+            keterangan VARCHAR(255),
+            tanggal_opname TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    `);
+    await db.query("CREATE INDEX IF NOT EXISTS idx_stok_opname_tanggal ON stok_opname_log(tanggal_opname)");
+    await db.query("CREATE INDEX IF NOT EXISTS idx_stok_opname_barang ON stok_opname_log(id_barang)");
+}
+
+module.exports = function registerBackupRoutes(app, db) {
+    app.get("/api/backup/download", async (req, res) => {
+        try {
+            await ensureStockOpnameLogTable(db);
+            const tables = {};
+            for (const table of TABLES) {
+                const result = await db.query(`SELECT * FROM ${identifier(table)}`);
+                tables[table] = result.rows;
+            }
+            const payload = {
+                format: BACKUP_FORMAT,
+                version: BACKUP_VERSION,
+                application: "WarungDB",
+                generatedAt: new Date().toISOString(),
+                note: "Backup data aplikasi. Struktur tabel, akun database, dan konfigurasi hosting tidak termasuk.",
+                tables
+            };
+            const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+            const json = JSON.stringify(payload, null, 2);
+            if (Buffer.byteLength(json, "utf8") > MAX_BACKUP_BYTES) {
+                return res.status(413).json({ error: "Backup melebihi batas aman 4 MB. Gunakan backup dari layanan database atau ekspor bertahap." });
+            }
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.setHeader("Content-Disposition", `attachment; filename="warungdb-backup-${stamp}.json"`);
+            res.setHeader("Cache-Control", "no-store");
+            return res.send(json);
+        } catch (error) {
+            console.error("Backup WarungDB gagal:", error);
+            return res.status(500).json({ error: "Backup gagal dibuat. Periksa koneksi database dan struktur tabel." });
+        }
+    });
+
+    app.post("/api/backup/restore", async (req, res) => {
+        const payload = req.body && req.body.backup;
+        if (Buffer.byteLength(JSON.stringify(req.body || {}), "utf8") > MAX_BACKUP_BYTES) {
+            return res.status(413).json({ error: "File backup melebihi batas 4 MB." });
+        }
+        const validationError = validateBackup(payload);
+        if (validationError) return res.status(400).json({ error: validationError });
+        if (req.body.confirm !== true) return res.status(400).json({ error: "Konfirmasi pemulihan belum diberikan." });
+
+        const client = await db.connect();
+        try {
+            await ensureStockOpnameLogTable(db);
+            const columnMap = {};
+            for (const table of TABLES) {
+                const result = await client.query(`
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = $1
+                    ORDER BY ordinal_position
+                `, [table]);
+                if (!result.rows.length) throw new Error(`Tabel ${table} tidak ditemukan pada schema ${process.env.DB_SCHEMA || "defaultdb"}.`);
+                columnMap[table] = result.rows.map(row => row.column_name);
+            }
+
+            await client.query("BEGIN");
+            for (const table of DELETE_ORDER) {
+                await client.query(`DELETE FROM ${identifier(table)}`);
+            }
+
+            for (const table of RESTORE_ORDER) {
+                const allowed = columnMap[table];
+                for (const row of payload.tables[table]) {
+                    const keys = allowed.filter(key => Object.prototype.hasOwnProperty.call(row, key));
+                    if (!keys.length) throw new Error(`Baris tanpa kolom yang dikenali pada tabel ${table}.`);
+                    const values = keys.map(key => row[key]);
+                    const placeholders = keys.map((_, index) => `$${index + 1}`).join(", ");
+                    await client.query(
+                        `INSERT INTO ${identifier(table)} (${keys.map(identifier).join(", ")}) VALUES (${placeholders})`,
+                        values
+                    );
+                }
+            }
+
+            // Sinkronkan sequence kolom identity/serial setelah ID lama dipulihkan.
+            for (const table of TABLES) {
+                const idColumn = {
+                    barang: "id_barang",
+                    transaksi: "id_transaksi",
+                    detail_transaksi: "id_detail",
+                    pengeluaran: "id_pengeluaran",
+                    stok_opname_log: "id_opname"
+                }[table];
+                const sequence = await client.query("SELECT pg_get_serial_sequence($1, $2) AS seq", [`${process.env.DB_SCHEMA || "defaultdb"}.${table}`, idColumn]);
+                if (sequence.rows[0]?.seq) {
+                    await client.query(
+                        `SELECT setval($1, COALESCE((SELECT MAX(${identifier(idColumn)}) FROM ${identifier(table)}), 1), EXISTS (SELECT 1 FROM ${identifier(table)}))`,
+                        [sequence.rows[0].seq]
+                    );
+                }
+            }
+
+            await client.query("COMMIT");
+            return res.json({
+                message: "Pemulihan berhasil. Data dari file backup sudah dimasukkan ke database.",
+                restored: Object.fromEntries(TABLES.map(table => [table, payload.tables[table].length]))
+            });
+        } catch (error) {
+            try { await client.query("ROLLBACK"); } catch (rollbackError) { console.error("Rollback backup gagal:", rollbackError); }
+            console.error("Pemulihan WarungDB gagal:", error);
+            return res.status(500).json({ error: "Pemulihan gagal. Periksa terminal server untuk detailnya." });
+        } finally {
+            client.release();
+        }
+    });
+};
+
+================================================================================
+FILE: routes/laporan-keuangan.routes.js
+================================================================================
+"use strict";
+
+function isValidDateOnly(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function roundMoney(value) {
+    return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+module.exports = function registerFinancialReportRoutes(app, db) {
+    app.get("/api/laporan-keuangan", async (req, res) => {
+        const { mulai, akhir } = req.query;
+        if (!isValidDateOnly(mulai) || !isValidDateOnly(akhir) || mulai > akhir) {
+            return res.status(400).json({ error: "Tanggal mulai dan akhir harus valid, dengan tanggal mulai tidak melewati tanggal akhir." });
+        }
+        const days = (Date.parse(`${akhir}T00:00:00Z`) - Date.parse(`${mulai}T00:00:00Z`)) / 86400000;
+        if (days > 1095) return res.status(400).json({ error: "Rentang laporan maksimal tiga tahun." });
+
+        let tahap = "menyiapkan laporan";
+        try {
+            tahap = "menghitung ringkasan transaksi";
+            const summaryResult = await db.query(`
+                SELECT
+                    COALESCE(SUM(CASE WHEN jenis_transaksi = 'PENJUALAN' THEN total ELSE 0 END), 0) AS total_penjualan,
+                    COALESCE(SUM(CASE WHEN jenis_transaksi = 'PEMBELIAN' THEN total ELSE 0 END), 0) AS total_pembelian,
+                    COUNT(*) FILTER (WHERE jenis_transaksi = 'PENJUALAN') AS jumlah_penjualan,
+                    COUNT(*) FILTER (WHERE jenis_transaksi = 'PEMBELIAN') AS jumlah_pembelian
+                FROM transaksi WHERE tanggal_transaksi::date BETWEEN $1::date AND $2::date
+            `, [mulai, akhir]);
+
+            tahap = "menghitung modal barang terjual";
+            const costResult = await db.query(`
+                SELECT COALESCE(SUM(dt.modal_satuan * dt.jumlah), 0) AS modal_barang_terjual
+                FROM detail_transaksi dt
+                INNER JOIN transaksi t ON t.id_transaksi = dt.id_transaksi
+                WHERE t.jenis_transaksi = 'PENJUALAN'
+                  AND t.tanggal_transaksi::date BETWEEN $1::date AND $2::date
+            `, [mulai, akhir]);
+
+            tahap = "menghitung pengeluaran";
+            const expenseResult = await db.query(`
+                SELECT COALESCE(SUM(jumlah), 0) AS total_pengeluaran, COUNT(*) AS jumlah_pengeluaran
+                FROM pengeluaran WHERE tanggal_pengeluaran::date BETWEEN $1::date AND $2::date
+            `, [mulai, akhir]);
+
+            tahap = "mengelompokkan transaksi harian";
+            const dailyTransactionResult = await db.query(`
+                SELECT to_char(tanggal_transaksi, 'YYYY-MM-DD') AS tanggal,
+                    COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PENJUALAN'), 0) AS penjualan,
+                    COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PEMBELIAN'), 0) AS pembelian
+                FROM transaksi WHERE tanggal_transaksi::date BETWEEN $1::date AND $2::date
+                GROUP BY tanggal_transaksi::date ORDER BY tanggal_transaksi::date
+            `, [mulai, akhir]);
+
+            tahap = "menghitung laba kotor harian";
+            const dailyProfitResult = await db.query(`
+                SELECT to_char(t.tanggal_transaksi, 'YYYY-MM-DD') AS tanggal,
+                    COALESCE(SUM((dt.harga_satuan - dt.modal_satuan) * dt.jumlah), 0) AS laba_kotor
+                FROM transaksi t INNER JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
+                WHERE t.jenis_transaksi = 'PENJUALAN'
+                  AND t.tanggal_transaksi::date BETWEEN $1::date AND $2::date
+                GROUP BY t.tanggal_transaksi::date ORDER BY t.tanggal_transaksi::date
+            `, [mulai, akhir]);
+
+            tahap = "mengelompokkan pengeluaran harian";
+            const dailyExpenseResult = await db.query(`
+                SELECT to_char(tanggal_pengeluaran, 'YYYY-MM-DD') AS tanggal, COALESCE(SUM(jumlah), 0) AS pengeluaran
+                FROM pengeluaran WHERE tanggal_pengeluaran::date BETWEEN $1::date AND $2::date
+                GROUP BY tanggal_pengeluaran::date ORDER BY tanggal_pengeluaran::date
+            `, [mulai, akhir]);
+
+            tahap = "mengelompokkan transaksi bulanan";
+            const monthlyTransactionResult = await db.query(`
+                SELECT to_char(tanggal_transaksi, 'YYYY-MM') AS bulan,
+                    COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PENJUALAN'), 0) AS penjualan,
+                    COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PEMBELIAN'), 0) AS pembelian
+                FROM transaksi WHERE tanggal_transaksi::date BETWEEN $1::date AND $2::date
+                GROUP BY date_trunc('month', tanggal_transaksi) ORDER BY date_trunc('month', tanggal_transaksi)
+            `, [mulai, akhir]);
+
+            tahap = "menghitung laba kotor bulanan";
+            const monthlyProfitResult = await db.query(`
+                SELECT to_char(t.tanggal_transaksi, 'YYYY-MM') AS bulan,
+                    COALESCE(SUM((dt.harga_satuan - dt.modal_satuan) * dt.jumlah), 0) AS laba_kotor
+                FROM transaksi t INNER JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
+                WHERE t.jenis_transaksi = 'PENJUALAN'
+                  AND t.tanggal_transaksi::date BETWEEN $1::date AND $2::date
+                GROUP BY date_trunc('month', t.tanggal_transaksi) ORDER BY date_trunc('month', t.tanggal_transaksi)
+            `, [mulai, akhir]);
+
+            tahap = "mengelompokkan pengeluaran bulanan";
+            const monthlyExpenseResult = await db.query(`
+                SELECT to_char(tanggal_pengeluaran, 'YYYY-MM') AS bulan, COALESCE(SUM(jumlah), 0) AS pengeluaran
+                FROM pengeluaran WHERE tanggal_pengeluaran::date BETWEEN $1::date AND $2::date
+                GROUP BY date_trunc('month', tanggal_pengeluaran) ORDER BY date_trunc('month', tanggal_pengeluaran)
+            `, [mulai, akhir]);
+
+            tahap = "menghitung peringkat barang";
+            const productResult = await db.query(`
+                SELECT b.id_barang, b.nama_barang, COALESCE(SUM(dt.jumlah), 0) AS jumlah_terjual,
+                    COALESCE(SUM(dt.subtotal), 0) AS omzet,
+                    COALESCE(SUM(dt.modal_satuan * dt.jumlah), 0) AS modal_terjual,
+                    COALESCE(SUM((dt.harga_satuan - dt.modal_satuan) * dt.jumlah), 0) AS laba_kotor
+                FROM detail_transaksi dt
+                INNER JOIN transaksi t ON t.id_transaksi = dt.id_transaksi
+                INNER JOIN barang b ON b.id_barang = dt.id_barang
+                WHERE t.jenis_transaksi = 'PENJUALAN'
+                  AND t.tanggal_transaksi::date BETWEEN $1::date AND $2::date
+                GROUP BY b.id_barang, b.nama_barang
+                ORDER BY laba_kotor DESC, jumlah_terjual DESC LIMIT 10
+            `, [mulai, akhir]);
+
+            const summary = summaryResult.rows[0] || {};
+            const modalTerjual = Number(costResult.rows[0]?.modal_barang_terjual || 0);
+            const totalPengeluaran = Number(expenseResult.rows[0]?.total_pengeluaran || 0);
+            const totalPenjualan = Number(summary.total_penjualan || 0);
+            const labaKotor = totalPenjualan - modalTerjual;
+
+            const byDate = new Map();
+            const getDay = date => {
+                if (!byDate.has(date)) byDate.set(date, { tanggal: date, penjualan: 0, pembelian: 0, laba_kotor: 0, pengeluaran: 0, laba_bersih: 0 });
+                return byDate.get(date);
+            };
+            for (const row of dailyTransactionResult.rows) {
+                const day = getDay(row.tanggal);
+                day.penjualan = Number(row.penjualan || 0);
+                day.pembelian = Number(row.pembelian || 0);
+            }
+            for (const row of dailyProfitResult.rows) getDay(row.tanggal).laba_kotor = Number(row.laba_kotor || 0);
+            for (const row of dailyExpenseResult.rows) getDay(row.tanggal).pengeluaran = Number(row.pengeluaran || 0);
+            const daily = [...byDate.values()].sort((a, b) => a.tanggal.localeCompare(b.tanggal)).map(day => ({
+                ...day, laba_bersih: roundMoney(day.laba_kotor - day.pengeluaran)
+            }));
+
+            const byMonth = new Map();
+            const getMonth = month => {
+                if (!byMonth.has(month)) byMonth.set(month, { bulan: month, penjualan: 0, pembelian: 0, laba_kotor: 0, pengeluaran: 0, laba_bersih: 0 });
+                return byMonth.get(month);
+            };
+            for (const row of monthlyTransactionResult.rows) {
+                const month = getMonth(row.bulan);
+                month.penjualan = Number(row.penjualan || 0);
+                month.pembelian = Number(row.pembelian || 0);
+            }
+            for (const row of monthlyProfitResult.rows) getMonth(row.bulan).laba_kotor = Number(row.laba_kotor || 0);
+            for (const row of monthlyExpenseResult.rows) getMonth(row.bulan).pengeluaran = Number(row.pengeluaran || 0);
+            const monthly = [...byMonth.values()].sort((a, b) => a.bulan.localeCompare(b.bulan)).map(month => ({
+                ...month, laba_bersih: roundMoney(month.laba_kotor - month.pengeluaran)
+            }));
+
+            return res.json({
+                periode: { mulai, akhir },
+                ringkasan: {
+                    total_penjualan: roundMoney(totalPenjualan),
+                    total_pembelian: roundMoney(summary.total_pembelian),
+                    modal_barang_terjual: roundMoney(modalTerjual),
+                    laba_kotor: roundMoney(labaKotor),
+                    total_pengeluaran: roundMoney(totalPengeluaran),
+                    laba_bersih: roundMoney(labaKotor - totalPengeluaran),
+                    jumlah_penjualan: Number(summary.jumlah_penjualan || 0),
+                    jumlah_pembelian: Number(summary.jumlah_pembelian || 0),
+                    jumlah_pengeluaran: Number(expenseResult.rows[0]?.jumlah_pengeluaran || 0)
+                },
+                harian: daily,
+                bulanan: monthly,
+                barang_teratas: productResult.rows.map(row => ({
+                    id_barang: Number(row.id_barang),
+                    nama_barang: row.nama_barang,
+                    jumlah_terjual: Number(row.jumlah_terjual || 0),
+                    omzet: roundMoney(row.omzet),
+                    modal_terjual: roundMoney(row.modal_terjual),
+                    laba_kotor: roundMoney(row.laba_kotor)
+                }))
+            });
+        } catch (error) {
+            console.error("Laporan keuangan gagal dibuat pada tahap:", tahap, {
+                code: error.code, message: error.message
+            });
+            const response = {
+                error: `Laporan keuangan gagal pada tahap: ${tahap}. Periksa terminal server untuk detailnya.`,
+                code: error.code || "REPORT_QUERY_FAILED"
+            };
+            if (process.env.NODE_ENV !== "production") response.detail = error.message;
+            return res.status(500).json(response);
+        }
+    });
+};
+
+================================================================================
+FILE: routes/stok-opname.routes.js
+================================================================================
+ "use strict";
+
+let auditTableReady = null;
+
+function ensureAuditTable(db) {
+    if (!auditTableReady) {
+        auditTableReady = (async () => {
+            await db.query(`
+                CREATE TABLE IF NOT EXISTS stok_opname_log (
+                    id_opname BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    id_barang INTEGER NOT NULL REFERENCES barang(id_barang) ON DELETE RESTRICT,
+                    stok_sebelum INTEGER NOT NULL,
+                    stok_fisik INTEGER NOT NULL,
+                    selisih INTEGER NOT NULL,
+                    keterangan VARCHAR(255),
+                    tanggal_opname TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
+            await db.query("CREATE INDEX IF NOT EXISTS idx_stok_opname_tanggal ON stok_opname_log(tanggal_opname)");
+            await db.query("CREATE INDEX IF NOT EXISTS idx_stok_opname_barang ON stok_opname_log(id_barang)");
+        })().catch(error => {
+            auditTableReady = null;
+            throw error;
+        });
+    }
+    return auditTableReady;
+}
+
+function validDateOnly(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function httpError(message, statusCode = 400) {
+    return Object.assign(new Error(message), { statusCode });
+}
+
+module.exports = function registerStockOpnameRoutes(app, db) {
+    app.get("/api/stok-opname/barang", async (req, res) => {
+        try {
+            await ensureAuditTable(db);
+            const { rows } = await db.query(`
+                SELECT id_barang, nama_barang, stok, stok_minimum
+                FROM barang ORDER BY nama_barang ASC, id_barang ASC
+            `);
+            return res.json(rows.map(row => ({
+                id_barang: Number(row.id_barang),
+                nama_barang: row.nama_barang,
+                stok: Number(row.stok),
+                stok_minimum: Number(row.stok_minimum || 0)
+            })));
+        } catch (error) {
+            console.error("Gagal mengambil barang untuk stok opname:", error);
+            return res.status(500).json({ error: "Daftar barang untuk stok opname gagal dimuat." });
+        }
+    });
+
+    app.post("/api/stok-opname", async (req, res) => {
+        const body = req.body || {};
+        const items = body.items;
+        const keterangan = body.keterangan == null ? null : String(body.keterangan).trim();
+        if (!Array.isArray(items) || items.length === 0 || items.length > 250) {
+            return res.status(400).json({ error: "Masukkan hasil hitung fisik untuk 1 sampai 250 barang." });
+        }
+        if (keterangan !== null && keterangan.length > 255) {
+            return res.status(400).json({ error: "Keterangan maksimal 255 karakter." });
+        }
+
+        const normalized = [];
+        const seen = new Set();
+        for (const item of items) {
+            const id_barang = Number(item?.id_barang);
+            const stok_fisik = Number(item?.stok_fisik);
+            if (!Number.isSafeInteger(id_barang) || id_barang <= 0 ||
+                !Number.isSafeInteger(stok_fisik) || stok_fisik < 0 || stok_fisik > 2147483647) {
+                return res.status(400).json({ error: "ID barang atau jumlah stok fisik tidak valid." });
+            }
+            if (seen.has(id_barang)) return res.status(400).json({ error: "Barang yang sama dikirim lebih dari satu kali." });
+            seen.add(id_barang);
+            normalized.push({ id_barang, stok_fisik });
+        }
+
+        const client = await db.connect();
+        try {
+            await ensureAuditTable(db);
+            await client.query("BEGIN");
+            const results = [];
+            let totalSelisih = 0;
+            let jumlahBerubah = 0;
+
+            for (const item of normalized) {
+                const result = await client.query(`
+                    SELECT id_barang, nama_barang, stok FROM barang
+                    WHERE id_barang = $1 FOR UPDATE
+                `, [item.id_barang]);
+                if (!result.rowCount) throw httpError(`Barang dengan ID ${item.id_barang} tidak ditemukan.`, 404);
+
+                const barang = result.rows[0];
+                const stokSebelum = Number(barang.stok);
+                const selisih = item.stok_fisik - stokSebelum;
+                if (!Number.isSafeInteger(stokSebelum) || stokSebelum < 0) {
+                    throw httpError(`Stok sistem untuk ${barang.nama_barang} tidak valid.`, 409);
+                }
+
+                await client.query(`
+                    INSERT INTO stok_opname_log (id_barang, stok_sebelum, stok_fisik, selisih, keterangan)
+                    VALUES ($1, $2, $3, $4, $5)
+                `, [item.id_barang, stokSebelum, item.stok_fisik, selisih, keterangan || null]);
+
+                if (selisih !== 0) {
+                    await client.query("UPDATE barang SET stok = $1 WHERE id_barang = $2", [item.stok_fisik, item.id_barang]);
+                    jumlahBerubah++;
+                }
+                totalSelisih += selisih;
+                results.push({
+                    id_barang: item.id_barang, nama_barang: barang.nama_barang,
+                    stok_sebelum: stokSebelum, stok_fisik: item.stok_fisik, selisih
+                });
+            }
+
+            await client.query("COMMIT");
+            return res.status(201).json({
+                message: "Stok opname berhasil disimpan.",
+                jumlah_diperiksa: results.length,
+                jumlah_barang_berubah: jumlahBerubah,
+                total_selisih: totalSelisih,
+                hasil: results
+            });
+        } catch (error) {
+            try { await client.query("ROLLBACK"); } catch (rollbackError) { console.error("Rollback stok opname gagal:", rollbackError); }
+            console.error("Stok opname gagal:", error);
+            return res.status(error.statusCode || 500).json({
+                error: error.statusCode ? error.message : "Stok opname gagal disimpan. Tidak ada perubahan yang diterapkan."
+            });
+        } finally {
+            client.release();
+        }
+    });
+
+    app.get("/api/riwayat-stok", async (req, res) => {
+        const { mulai, akhir } = req.query;
+        if ((mulai && !validDateOnly(mulai)) || (akhir && !validDateOnly(akhir)) || (mulai && akhir && mulai > akhir)) {
+            return res.status(400).json({ error: "Rentang tanggal riwayat stok tidak valid." });
+        }
+        if (mulai && akhir) {
+            const days = (Date.parse(`${akhir}T00:00:00Z`) - Date.parse(`${mulai}T00:00:00Z`)) / 86400000;
+            if (days > 1095) return res.status(400).json({ error: "Rentang riwayat maksimal tiga tahun." });
+        }
+
+        const trxConditions = ["t.jenis_transaksi IN ('PEMBELIAN', 'PENJUALAN')"];
+        const opnameConditions = ["1 = 1"];
+        const trxParams = [];
+        const opnameParams = [];
+        if (mulai) {
+            trxParams.push(mulai); opnameParams.push(mulai);
+            trxConditions.push(`t.tanggal_transaksi::date >= $${trxParams.length}`);
+            opnameConditions.push(`o.tanggal_opname::date >= $${opnameParams.length}`);
+        }
+        if (akhir) {
+            trxParams.push(akhir); opnameParams.push(akhir);
+            trxConditions.push(`t.tanggal_transaksi::date <= $${trxParams.length}`);
+            opnameConditions.push(`o.tanggal_opname::date <= $${opnameParams.length}`);
+        }
+
+        try {
+            await ensureAuditTable(db);
+            const params = [...trxParams, ...opnameParams];
+            const opnameOffset = trxParams.length;
+            const adjustedOpnameConditions = opnameConditions.map(condition =>
+                condition.replace(/\$(\d+)/g, (_, n) => `$${Number(n) + opnameOffset}`)
+            );
+            const { rows } = await db.query(`
+                SELECT * FROM (
+                    SELECT
+                        CONCAT('TRX-', dt.id_detail) AS id_riwayat,
+                        t.tanggal_transaksi AS tanggal_perubahan,
+                        t.jenis_transaksi AS jenis_perubahan,
+                        b.id_barang, b.nama_barang,
+                        CASE WHEN t.jenis_transaksi = 'PEMBELIAN' THEN dt.jumlah ELSE -dt.jumlah END AS perubahan,
+                        NULL::integer AS stok_sebelum,
+                        NULL::integer AS stok_sesudah,
+                        t.catatan AS keterangan
+                    FROM transaksi t
+                    INNER JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
+                    INNER JOIN barang b ON b.id_barang = dt.id_barang
+                    WHERE ${trxConditions.join(" AND ")}
+
+                    UNION ALL
+
+                    SELECT
+                        CONCAT('OPNAME-', o.id_opname) AS id_riwayat,
+                        o.tanggal_opname AS tanggal_perubahan,
+                        'STOK_OPNAME' AS jenis_perubahan,
+                        b.id_barang, b.nama_barang, o.selisih AS perubahan,
+                        o.stok_sebelum, o.stok_fisik AS stok_sesudah, o.keterangan
+                    FROM stok_opname_log o
+                    INNER JOIN barang b ON b.id_barang = o.id_barang
+                    WHERE ${adjustedOpnameConditions.join(" AND ")}
+                ) AS mutasi
+                ORDER BY tanggal_perubahan DESC, id_riwayat DESC
+                LIMIT 500
+            `, params);
+            return res.json(rows.map(row => ({
+                ...row,
+                perubahan: Number(row.perubahan),
+                stok_sebelum: row.stok_sebelum == null ? null : Number(row.stok_sebelum),
+                stok_sesudah: row.stok_sesudah == null ? null : Number(row.stok_sesudah)
+            })));
+        } catch (error) {
+            console.error("Gagal mengambil riwayat perubahan stok:", error);
+            return res.status(500).json({ error: "Riwayat stok gagal dimuat. Periksa koneksi dan struktur database." });
+        }
+    });
+};
+
+================================================================================
+FILE: scripts/setup-auth.js
+================================================================================
+"use strict";
+
+const crypto = require("crypto");
+const readline = require("readline");
+const { hashPassword } = require("../auth");
+
+function askVisible(question) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    return new Promise(resolve => rl.question(question, answer => {
+        rl.close();
+        resolve(answer.trim());
+    }));
+}
+
+function askHidden(question) {
+    return new Promise((resolve, reject) => {
+        if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") {
+            return reject(new Error("Jalankan skrip ini langsung di terminal interaktif agar password tidak ditampilkan."));
+        }
+
+        const stdin = process.stdin;
+        let value = "";
+        process.stdout.write(question);
+        stdin.setRawMode(true);
+        stdin.resume();
+        stdin.setEncoding("utf8");
+
+        function cleanup() {
+            stdin.removeListener("data", onData);
+            stdin.setRawMode(false);
+            stdin.pause();
+            process.stdout.write("\n");
+        }
+
+        function onData(chunk) {
+            for (const character of chunk) {
+                if (character === "\u0003") {
+                    cleanup();
+                    process.exit(130);
+                }
+                if (character === "\r" || character === "\n") {
+                    cleanup();
+                    resolve(value);
+                    return;
+                }
+                if (character === "\u0008" || character === "\u007f") {
+                    value = value.slice(0, -1);
+                    continue;
+                }
+                if (character >= " ") value += character;
+            }
+        }
+
+        stdin.on("data", onData);
+    });
+}
+
+async function main() {
+    const username = await askVisible("Username administrator: ");
+    if (!username || username.length > 100) {
+        throw new Error("Username harus berisi 1–100 karakter.");
+    }
+
+    const password = await askHidden("Password administrator (minimal 12 karakter): ");
+    const confirmation = await askHidden("Ulangi password: ");
+    if (password !== confirmation) throw new Error("Password tidak sama.");
+
+    const passwordHash = await hashPassword(password);
+    const sessionSecret = crypto.randomBytes(48).toString("hex");
+
+    console.log("\nSalin tiga baris berikut ke environment variables lokal dan hosting:");
+    console.log(`ADMIN_USERNAME=${username}`);
+    console.log(`ADMIN_PASSWORD_HASH=${passwordHash}`);
+    console.log(`SESSION_SECRET=${sessionSecret}`);
+    console.log("\nSimpan rahasia ini di .env/Environment Variables, jangan commit ke GitHub.");
+}
+
+main().catch(error => {
+    console.error("\nGagal menyiapkan akun administrator:", error.message);
+    process.exitCode = 1;
+});
+
+================================================================================
+FILE: server.js
+================================================================================
+const fs = require("fs");
+const path = require("path");
+require("dotenv").config();
+
+const express = require("express");
+const { Pool } = require("pg");
+const { createAuth } = require("./auth");
+
+const registerBackupRoutes = require("./routes/backup.routes");
+const registerFinancialReportRoutes = require("./routes/laporan-keuangan.routes");
+const registerStockOpnameRoutes = require("./routes/stok-opname.routes");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const ssl = process.env.PG_CA_PATH
+    ? {
+        ca: fs.readFileSync(path.resolve(process.env.PG_CA_PATH), "utf8"),
+        rejectUnauthorized: true
+      }
+    : { rejectUnauthorized: false };
+
+const db = new Pool({
+    host: process.env.DB_HOST,
+    port: Number(process.env.DB_PORT || 5432),
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME || "defaultdb",
+    ssl,
+    options: "-c search_path=defaultdb,public",
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000
+});
+
+app.use(express.json({ limit: "4mb" }));
+
+const auth = createAuth({
+    adminUsername: process.env.ADMIN_USERNAME,
+    adminPasswordHash: process.env.ADMIN_PASSWORD_HASH,
+    sessionSecret: process.env.SESSION_SECRET,
+    secureCookies: process.env.NODE_ENV === "production"
+});
+
+app.post("/auth/login", auth.login);
+app.post("/auth/logout", auth.logout);
+app.get("/auth/session", auth.session);
+
+app.use(auth.requireAuthentication);
+
+registerBackupRoutes(app, db);
+registerStockOpnameRoutes(app, db);
+registerFinancialReportRoutes(app, db);
+
+app.use(express.static(path.join(__dirname, "public")));
+
+function validProduct(product) {
+    if (!product || typeof product !== "object") return false;
+
+    const nama_barang = String(product.nama_barang ?? "").trim();
+    const harga_beli = Number(product.harga_beli);
+    const harga_jual = Number(product.harga_jual);
+    const stok = Number(product.stok ?? 0);
+    const stok_minimum = Number(product.stok_minimum ?? 5);
+
+    return nama_barang.length > 0 &&
+        nama_barang.length <= 100 &&
+        Number.isFinite(harga_beli) && harga_beli >= 0 &&
+        Number.isFinite(harga_jual) && harga_jual >= 0 &&
+        Number.isInteger(stok) && stok >= 0 &&
+        Number.isInteger(stok_minimum) && stok_minimum >= 0;
+}
+
+function apiError(res, error, message) {
+    console.error(message, error);
+    return res.status(500).json({ error });
+}
+
+app.get("/barang", async (req, res) => {
+    try {
+        const { rows } = await db.query("SELECT * FROM barang ORDER BY id_barang DESC");
+        res.json(rows);
+    } catch (error) {
+        apiError(res, "Gagal mengambil data barang.", error);
+    }
+});
+
+app.post("/barang", async (req, res) => {
+    if (!validProduct(req.body)) {
+        return res.status(400).json({ error: "Periksa nama, harga, dan stok." });
+    }
+    try {
+        const { nama_barang, harga_beli, harga_jual, stok, stok_minimum = 5 } = req.body;
+        const result = await db.query(
+            `INSERT INTO barang (nama_barang, harga_beli, harga_jual, stok, stok_minimum)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id_barang`,
+            [nama_barang.trim(), Number(harga_beli), Number(harga_jual), Number(stok), Number(stok_minimum)]
+        );
+        res.status(201).json({
+            message: "Barang berhasil ditambahkan.",
+            id_barang: result.rows[0].id_barang
+        });
+    } catch (error) {
+        apiError(res, "Gagal menambahkan barang.", error);
+    }
+});
+
+app.put("/barang/:id", async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0 || !validProduct(req.body)) {
+        return res.status(400).json({ error: "ID atau data barang tidak valid." });
+    }
+    try {
+        const { nama_barang, harga_beli, harga_jual, stok, stok_minimum = 5 } = req.body;
+        const result = await db.query(
+            `UPDATE barang
+             SET nama_barang = $1, harga_beli = $2, harga_jual = $3,
+                 stok = $4, stok_minimum = $5
+             WHERE id_barang = $6`,
+            [nama_barang.trim(), Number(harga_beli), Number(harga_jual), Number(stok), Number(stok_minimum), id]
+        );
+        if (result.rowCount === 0) {
+            return res.status(404).json({ error: "Barang tidak ditemukan." });
+        }
+        res.json({ message: "Barang berhasil diperbarui." });
+    } catch (error) {
+        apiError(res, "Gagal memperbarui barang.", error);
+    }
+});
+
+app.delete("/barang/:id", async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: "ID barang tidak valid." });
+    }
+    try {
+        const result = await db.query("DELETE FROM barang WHERE id_barang = $1", [id]);
+        if (result.rowCount === 0) {
+            return res.status(404).json({ error: "Barang tidak ditemukan." });
+        }
+        return res.json({ message: "Barang berhasil dihapus." });
+    } catch (error) {
+        if (error.code === "23503") {
+            return res.status(409).json({
+                error: "Barang tidak dapat dihapus karena sudah digunakan dalam riwayat transaksi."
+            });
+        }
+        return apiError(res, "Terjadi kesalahan saat menghapus barang.", error);
+    }
+});
+
+app.get("/transaksi", async (req, res) => {
+    try {
+        const { rows } = await db.query(`
+            SELECT id_transaksi, jenis_transaksi, tanggal_transaksi, total, catatan
+            FROM transaksi ORDER BY tanggal_transaksi DESC
+        `);
+        res.json(rows);
+    } catch (error) {
+        apiError(res, "Gagal mengambil data transaksi.", error);
+    }
+});
+
+app.get("/pengeluaran", async (req, res) => {
+    try {
+        const { rows } = await db.query(`
+            SELECT id_pengeluaran, tanggal_pengeluaran, kategori, keterangan, jumlah
+            FROM pengeluaran ORDER BY tanggal_pengeluaran DESC
+        `);
+        res.json(rows);
+    } catch (error) {
+        apiError(res, "Gagal mengambil data pengeluaran.", error);
+    }
+});
+
+function validNote(value) {
+    return value === null || (typeof value === "string" && value.length <= 255);
+}
+
+function normalizeTransactionItems(items, includePrice) {
+    if (!Array.isArray(items) || items.length === 0) {
+        throw Object.assign(new Error("Transaksi harus memiliki minimal satu barang."), { statusCode: 400 });
+    }
+    const seen = new Set();
+    return items.map(item => {
+        const id_barang = Number(item.id_barang);
+        const jumlah = Number(item.jumlah);
+        const harga_satuan = includePrice ? Number(item.harga_satuan) : undefined;
+        if (!Number.isInteger(id_barang) || id_barang <= 0 ||
+            !Number.isInteger(jumlah) || jumlah <= 0 ||
+            (includePrice && (!Number.isFinite(harga_satuan) || harga_satuan < 0 || harga_satuan > 9999999999.99))) {
+            throw Object.assign(new Error("ID barang, jumlah, atau harga tidak valid."), { statusCode: 400 });
+        }
+        if (seen.has(id_barang)) {
+            throw Object.assign(new Error("Barang yang sama tidak boleh muncul dua kali dalam satu transaksi."), { statusCode: 400 });
+        }
+        seen.add(id_barang);
+        return includePrice
+            ? { id_barang, jumlah, harga_cents: Math.round(harga_satuan * 100) }
+            : { id_barang, jumlah };
+    });
+}
+
+app.post("/pembelian", async (req, res) => {
+    const { items, catatan = null } = req.body || {};
+    if (!validNote(catatan)) return res.status(400).json({ error: "Catatan harus berupa teks maksimal 255 karakter." });
+
+    let normalized;
+    try {
+        normalized = normalizeTransactionItems(items, true);
+    } catch (error) {
+        return res.status(error.statusCode || 400).json({ error: error.message });
+    }
+
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+        const trx = await client.query(
+            `INSERT INTO transaksi (jenis_transaksi, total, catatan)
+             VALUES ('PEMBELIAN', 0, $1) RETURNING id_transaksi`,
+            [catatan]
+        );
+        const id_transaksi = trx.rows[0].id_transaksi;
+        let totalCents = 0;
+
+        for (const item of normalized) {
+            const result = await client.query(
+                `SELECT id_barang, harga_beli, stok FROM barang
+                 WHERE id_barang = $1 FOR UPDATE`,
+                [item.id_barang]
+            );
+            if (!result.rowCount) throw Object.assign(new Error(`Barang dengan ID ${item.id_barang} tidak ditemukan.`), { statusCode: 404 });
+
+            const barang = result.rows[0];
+            const stokLama = Number(barang.stok);
+            const modalLamaCents = Math.round(Number(barang.harga_beli) * 100);
+            if (!Number.isInteger(stokLama) || stokLama < 0 || stokLama + item.jumlah > 2147483647) {
+                throw Object.assign(new Error("Jumlah stok melebihi batas yang diperbolehkan."), { statusCode: 400 });
+            }
+
+            const subtotalCents = item.jumlah * item.harga_cents;
+            if (!Number.isSafeInteger(subtotalCents) || totalCents + subtotalCents > Number.MAX_SAFE_INTEGER) {
+                throw Object.assign(new Error("Nilai total transaksi terlalu besar."), { statusCode: 400 });
+            }
+
+            const stokBaru = stokLama + item.jumlah;
+            const modalBaruCents = Math.round((stokLama * modalLamaCents + item.jumlah * item.harga_cents) / stokBaru);
+
+            await client.query(
+                `INSERT INTO detail_transaksi
+                 (id_transaksi, id_barang, jumlah, harga_satuan, modal_satuan, subtotal)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [id_transaksi, item.id_barang, item.jumlah, item.harga_cents / 100, item.harga_cents / 100, subtotalCents / 100]
+            );
+            await client.query(
+                `UPDATE barang SET stok = stok + $1, harga_beli = $2 WHERE id_barang = $3`,
+                [item.jumlah, modalBaruCents / 100, item.id_barang]
+            );
+            totalCents += subtotalCents;
+        }
+
+        await client.query("UPDATE transaksi SET total = $1 WHERE id_transaksi = $2", [totalCents / 100, id_transaksi]);
+        await client.query("COMMIT");
+        return res.status(201).json({ message: "Transaksi pembelian berhasil dicatat.", id_transaksi, total: totalCents / 100 });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        if (error.statusCode) return res.status(error.statusCode).json({ error: error.message });
+        return apiError(res, "Transaksi pembelian gagal diproses.", error);
+    } finally {
+        client.release();
+    }
+});
+
+app.post("/penjualan", async (req, res) => {
+    const { items, catatan = null } = req.body || {};
+    if (!validNote(catatan)) return res.status(400).json({ error: "Catatan harus berupa teks maksimal 255 karakter." });
+
+    let normalized;
+    try {
+        normalized = normalizeTransactionItems(items, false);
+    } catch (error) {
+        return res.status(error.statusCode || 400).json({ error: error.message });
+    }
+
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+        const trx = await client.query(
+            `INSERT INTO transaksi (jenis_transaksi, total, catatan)
+             VALUES ('PENJUALAN', 0, $1) RETURNING id_transaksi`,
+            [catatan]
+        );
+        const id_transaksi = trx.rows[0].id_transaksi;
+        let totalPenjualanCents = 0;
+        let totalModalCents = 0;
+
+        for (const item of normalized) {
+            const result = await client.query(
+                `SELECT id_barang, nama_barang, harga_jual, harga_beli, stok
+                 FROM barang WHERE id_barang = $1 FOR UPDATE`,
+                [item.id_barang]
+            );
+            if (!result.rowCount) throw Object.assign(new Error(`Barang dengan ID ${item.id_barang} tidak ditemukan.`), { statusCode: 404 });
+
+            const barang = result.rows[0];
+            const stok = Number(barang.stok);
+            const hargaJualCents = Math.round(Number(barang.harga_jual) * 100);
+            const modalCents = Math.round(Number(barang.harga_beli) * 100);
+            if (!Number.isInteger(stok) || stok < 0 ||
+                !Number.isSafeInteger(hargaJualCents) || hargaJualCents < 0 ||
+                !Number.isSafeInteger(modalCents) || modalCents < 0) {
+                throw Object.assign(new Error(`Data stok atau harga untuk ${barang.nama_barang} tidak valid.`), { statusCode: 400 });
+            }
+            if (stok < item.jumlah) {
+                throw Object.assign(new Error(`Stok ${barang.nama_barang} tidak mencukupi. Stok tersedia: ${stok}.`), { statusCode: 409 });
+            }
+
+            const subtotal = item.jumlah * hargaJualCents;
+            const modalTotal = item.jumlah * modalCents;
+            const limit = 99999999999999;
+            if (!Number.isSafeInteger(subtotal) || !Number.isSafeInteger(modalTotal) ||
+                totalPenjualanCents + subtotal > limit || totalModalCents + modalTotal > limit) {
+                throw Object.assign(new Error("Nilai transaksi melebihi batas yang diperbolehkan."), { statusCode: 400 });
+            }
+
+            await client.query(
+                `INSERT INTO detail_transaksi
+                 (id_transaksi, id_barang, jumlah, harga_satuan, modal_satuan, subtotal)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [id_transaksi, item.id_barang, item.jumlah, hargaJualCents / 100, modalCents / 100, subtotal / 100]
+            );
+            await client.query("UPDATE barang SET stok = stok - $1 WHERE id_barang = $2", [item.jumlah, item.id_barang]);
+            totalPenjualanCents += subtotal;
+            totalModalCents += modalTotal;
+        }
+
+        await client.query("UPDATE transaksi SET total = $1 WHERE id_transaksi = $2", [totalPenjualanCents / 100, id_transaksi]);
+        await client.query("COMMIT");
+        return res.status(201).json({
+            message: "Transaksi penjualan berhasil dicatat.",
+            id_transaksi,
+            total: totalPenjualanCents / 100,
+            total_modal: totalModalCents / 100,
+            keuntungan_kotor: (totalPenjualanCents - totalModalCents) / 100
+        });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        if (error.statusCode) return res.status(error.statusCode).json({ error: error.message });
+        return apiError(res, "Transaksi penjualan gagal diproses.", error);
+    } finally {
+        client.release();
+    }
+});
+
+app.get("/riwayat-transaksi", async (req, res) => {
+    try {
+        const { rows } = await db.query(`
+            SELECT t.id_transaksi, t.jenis_transaksi,
+                to_char(t.tanggal_transaksi, 'YYYY-MM-DD HH24:MI:SS') AS tanggal_transaksi,
+                t.total AS total_transaksi, t.catatan, dt.id_detail, dt.id_barang,
+                COALESCE(b.nama_barang, CONCAT('Barang #', dt.id_barang)) AS nama_barang,
+                dt.jumlah, dt.harga_satuan, dt.modal_satuan, dt.subtotal,
+                CASE WHEN t.jenis_transaksi = 'PENJUALAN'
+                     THEN (dt.harga_satuan - dt.modal_satuan) * dt.jumlah
+                     ELSE 0 END AS keuntungan_kotor
+            FROM transaksi t
+            LEFT JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
+            LEFT JOIN barang b ON b.id_barang = dt.id_barang
+            ORDER BY t.tanggal_transaksi DESC, t.id_transaksi DESC, dt.id_detail ASC
+        `);
+        res.json(rows);
+    } catch (error) {
+        apiError(res, "Gagal mengambil riwayat transaksi.", error);
+    }
+});
+
+app.get("/stok-menipis", async (req, res) => {
+    try {
+        const { rows } = await db.query(`
+            SELECT id_barang, nama_barang, harga_beli, harga_jual, stok, stok_minimum,
+                GREATEST((stok_minimum * 2) - stok, 0) AS rekomendasi_pembelian
+            FROM barang WHERE stok <= stok_minimum
+            ORDER BY stok ASC, nama_barang ASC
+        `);
+        res.json(rows);
+    } catch (error) {
+        apiError(res, "Gagal mengambil data stok menipis.", error);
+    }
+});
+
+app.post("/pengeluaran", async (req, res) => {
+    const { kategori, keterangan = null, jumlah } = req.body || {};
+    const kategoriBersih = typeof kategori === "string" ? kategori.trim() : "";
+    const keteranganBersih = typeof keterangan === "string" ? keterangan.trim() : keterangan;
+    const jumlahAngka = Number(jumlah);
+
+    if (!kategoriBersih || kategoriBersih.length > 100) {
+        return res.status(400).json({ error: "Kategori wajib diisi, maksimal 100 karakter." });
+    }
+    if (keteranganBersih !== null &&
+        (typeof keteranganBersih !== "string" || keteranganBersih.length > 255)) {
+        return res.status(400).json({ error: "Keterangan maksimal 255 karakter." });
+    }
+    if (!Number.isFinite(jumlahAngka) || jumlahAngka <= 0 || jumlahAngka > 90000000000000) {
+        return res.status(400).json({ error: "Jumlah pengeluaran harus lebih besar dari nol." });
+    }
+    const jumlahSen = Math.round(jumlahAngka * 100);
+    if (!Number.isSafeInteger(jumlahSen) || jumlahSen <= 0) {
+        return res.status(400).json({ error: "Nilai pengeluaran tidak valid." });
+    }
+
+    try {
+        const result = await db.query(
+            `INSERT INTO pengeluaran (kategori, keterangan, jumlah)
+             VALUES ($1, $2, $3) RETURNING id_pengeluaran`,
+            [kategoriBersih, keteranganBersih || null, jumlahSen / 100]
+        );
+        res.status(201).json({
+            message: "Pengeluaran berhasil dicatat.",
+            id_pengeluaran: result.rows[0].id_pengeluaran,
+            kategori: kategoriBersih,
+            jumlah: jumlahSen / 100
+        });
+    } catch (error) {
+        apiError(res, "Pengeluaran gagal disimpan.", error);
+    }
+});
+
+app.get("/dashboard", async (req, res) => {
+    try {
+        const [barangResult, transaksiResult, profitResult, expenseResult] = await Promise.all([
+            db.query(`
+                SELECT COUNT(*) AS jumlah_jenis_barang, COALESCE(SUM(stok), 0) AS total_unit_stok,
+                    COALESCE(SUM(stok * harga_beli), 0) AS nilai_modal_persediaan,
+                    COALESCE(SUM(CASE WHEN stok <= stok_minimum THEN 1 ELSE 0 END), 0) AS jumlah_barang_stok_rendah
+                FROM barang
+            `),
+            db.query(`
+                SELECT
+                    COALESCE(SUM(CASE WHEN jenis_transaksi = 'PEMBELIAN' AND tanggal_transaksi::date = CURRENT_DATE THEN total ELSE 0 END), 0) AS pembelian_hari_ini,
+                    COALESCE(SUM(CASE WHEN jenis_transaksi = 'PENJUALAN' AND tanggal_transaksi::date = CURRENT_DATE THEN total ELSE 0 END), 0) AS penjualan_hari_ini,
+                    COALESCE(SUM(CASE WHEN jenis_transaksi = 'PEMBELIAN' AND date_trunc('month', tanggal_transaksi) = date_trunc('month', CURRENT_DATE) THEN total ELSE 0 END), 0) AS pembelian_bulan_ini,
+                    COALESCE(SUM(CASE WHEN jenis_transaksi = 'PENJUALAN' AND date_trunc('month', tanggal_transaksi) = date_trunc('month', CURRENT_DATE) THEN total ELSE 0 END), 0) AS penjualan_bulan_ini
+                FROM transaksi
+            `),
+            db.query(`
+                SELECT
+                    COALESCE(SUM(CASE WHEN t.tanggal_transaksi::date = CURRENT_DATE THEN (dt.harga_satuan - dt.modal_satuan) * dt.jumlah ELSE 0 END), 0) AS keuntungan_kotor_hari_ini,
+                    COALESCE(SUM(CASE WHEN date_trunc('month', t.tanggal_transaksi) = date_trunc('month', CURRENT_DATE) THEN (dt.harga_satuan - dt.modal_satuan) * dt.jumlah ELSE 0 END), 0) AS keuntungan_kotor_bulan_ini
+                FROM transaksi t INNER JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
+                WHERE t.jenis_transaksi = 'PENJUALAN'
+            `),
+            db.query(`
+                SELECT
+                    COALESCE(SUM(CASE WHEN tanggal_pengeluaran::date = CURRENT_DATE THEN jumlah ELSE 0 END), 0) AS pengeluaran_hari_ini,
+                    COALESCE(SUM(CASE WHEN date_trunc('month', tanggal_pengeluaran) = date_trunc('month', CURRENT_DATE) THEN jumlah ELSE 0 END), 0) AS pengeluaran_bulan_ini
+                FROM pengeluaran
+            `)
+        ]);
+
+        const barang = barangResult.rows[0];
+        const transaksi = transaksiResult.rows[0];
+        const keuntungan = profitResult.rows[0];
+        const pengeluaran = expenseResult.rows[0];
+
+        return res.json({
+            persediaan: barang,
+            transaksi,
+            keuntungan: {
+                ...keuntungan,
+                keuntungan_bersih_hari_ini: Number(keuntungan.keuntungan_kotor_hari_ini) - Number(pengeluaran.pengeluaran_hari_ini),
+                keuntungan_bersih_bulan_ini: Number(keuntungan.keuntungan_kotor_bulan_ini) - Number(pengeluaran.pengeluaran_bulan_ini)
+            },
+            pengeluaran
+        });
+    } catch (error) {
+        apiError(res, "Gagal mengambil data dashboard.", error);
+    }
+});
+
+app.use((req, res) => {
+    const apiPrefixes = [
+        "/barang", "/transaksi", "/riwayat-transaksi", "/pembelian",
+        "/penjualan", "/stok-menipis", "/pengeluaran", "/dashboard",
+        "/api/backup", "/api/stok-opname", "/api/riwayat-stok", "/api/laporan-keuangan"
+    ];
+    if (apiPrefixes.some(prefix => req.path === prefix || req.path.startsWith(prefix + "/"))) {
+        return res.status(404).json({ error: `Endpoint API tidak ditemukan: ${req.method} ${req.path}` });
+    }
+    return res.status(404).send("Halaman tidak ditemukan.");
+});
+
+async function startServer() {
+    try {
+        await db.query("SELECT 1");
+        app.listen(PORT, "0.0.0.0", () => {
+            console.log(`WarungDB PostgreSQL berjalan di port ${PORT}`);
+        });
+    } catch (error) {
+        console.error("Gagal terhubung ke PostgreSQL:", error.message);
+        process.exit(1);
+    }
+}
+
+startServer();
+
+process.on("SIGTERM", async () => {
+    await db.end();
+    process.exit(0);
+});
+

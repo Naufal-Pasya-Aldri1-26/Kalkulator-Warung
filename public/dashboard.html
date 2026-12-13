@@ -1,115 +1,23 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard - WarungDB</title>
-    <link rel="stylesheet" href="style.css">
-    <script src="dashboard.js" defer></script>
-    <script src="navigation.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Buku Kas — WarungDB</title>
+<link rel="stylesheet" href="style.css">
 </head>
-<body>
-    <main class="container">
-        <h1>Dashboard WarungDB</h1>
-        <p>Ringkasan persediaan, penjualan, modal, dan biaya warung.</p>
-
-        <nav id="menu-utama" aria-label="Navigasi utama"></nav>
-
-        <p id="pesan" role="status" aria-live="polite">
-            Memuat data dashboard...
-        </p>
-
-        <section>
-            <h2>Persediaan Saat Ini</h2>
-
-            <p>
-                Jenis barang:
-                <strong id="jumlah-jenis-barang">-</strong>
-            </p>
-
-            <p>
-                Total unit dalam stok:
-                <strong id="total-unit-stok">-</strong>
-            </p>
-
-            <p>
-                Perkiraan modal persediaan:
-                <strong id="nilai-modal-persediaan">-</strong>
-            </p>
-
-            <p>
-                Barang mencapai batas stok minimum:
-                <strong id="jumlah-barang-stok-rendah">-</strong>
-            </p>
-        </section>
-
-        <section>
-            <h2>Ringkasan Hari Ini</h2>
-
-            <p>
-                Pembelian barang dagangan:
-                <strong id="pembelian-hari-ini">-</strong>
-            </p>
-
-            <p>
-                Total penjualan:
-                <strong id="penjualan-hari-ini">-</strong>
-            </p>
-
-            <p>
-                Keuntungan kotor:
-                <strong id="keuntungan-kotor-hari-ini">-</strong>
-            </p>
-
-            <p>
-                Pengeluaran operasional:
-                <strong id="pengeluaran-hari-ini">-</strong>
-            </p>
-
-            <p>
-                Keuntungan bersih:
-                <strong id="keuntungan-bersih-hari-ini">-</strong>
-            </p>
-        </section>
-
-        <section>
-            <h2>Ringkasan Bulan Ini</h2>
-
-            <p>
-                Pembelian barang dagangan:
-                <strong id="pembelian-bulan-ini">-</strong>
-            </p>
-
-            <p>
-                Total penjualan:
-                <strong id="penjualan-bulan-ini">-</strong>
-            </p>
-
-            <p>
-                Keuntungan kotor:
-                <strong id="keuntungan-kotor-bulan-ini">-</strong>
-            </p>
-
-            <p>
-                Pengeluaran operasional:
-                <strong id="pengeluaran-bulan-ini">-</strong>
-            </p>
-
-            <p>
-                Keuntungan bersih:
-                <strong id="keuntungan-bersih-bulan-ini">-</strong>
-            </p>
-        </section>
-
-        <button type="button" id="muat-ulang">
-            Muat Ulang Dashboard
-        </button>
-
-        <p>
-            Keuntungan bersih di halaman ini berarti keuntungan kotor
-            dikurangi pengeluaran operasional yang sudah dicatat.
-            Hasil belum mencakup biaya lain yang belum dimasukkan ke sistem.
-        </p>
-    </main>
+<body data-page="dashboard">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="dashboard.js"></script>
 </body>
 </html>

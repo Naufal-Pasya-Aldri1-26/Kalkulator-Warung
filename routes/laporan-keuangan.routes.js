@@ -48,7 +48,7 @@ module.exports = function registerFinancialReportRoutes(app, db) {
 
             tahap = "mengelompokkan transaksi harian";
             const dailyTransactionResult = await db.query(`
-                SELECT to_char(tanggal_transaksi, 'YYYY-MM-DD') AS tanggal,
+                SELECT to_char(tanggal_transaksi::date, 'YYYY-MM-DD') AS tanggal,
                     COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PENJUALAN'), 0) AS penjualan,
                     COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PEMBELIAN'), 0) AS pembelian
                 FROM transaksi WHERE tanggal_transaksi::date BETWEEN $1::date AND $2::date
@@ -57,7 +57,7 @@ module.exports = function registerFinancialReportRoutes(app, db) {
 
             tahap = "menghitung laba kotor harian";
             const dailyProfitResult = await db.query(`
-                SELECT to_char(t.tanggal_transaksi, 'YYYY-MM-DD') AS tanggal,
+                SELECT to_char(t.tanggal_transaksi::date, 'YYYY-MM-DD') AS tanggal,
                     COALESCE(SUM((dt.harga_satuan - dt.modal_satuan) * dt.jumlah), 0) AS laba_kotor
                 FROM transaksi t INNER JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
                 WHERE t.jenis_transaksi = 'PENJUALAN'
@@ -67,14 +67,14 @@ module.exports = function registerFinancialReportRoutes(app, db) {
 
             tahap = "mengelompokkan pengeluaran harian";
             const dailyExpenseResult = await db.query(`
-                SELECT to_char(tanggal_pengeluaran, 'YYYY-MM-DD') AS tanggal, COALESCE(SUM(jumlah), 0) AS pengeluaran
+                SELECT to_char(tanggal_pengeluaran::date, 'YYYY-MM-DD') AS tanggal, COALESCE(SUM(jumlah), 0) AS pengeluaran
                 FROM pengeluaran WHERE tanggal_pengeluaran::date BETWEEN $1::date AND $2::date
                 GROUP BY tanggal_pengeluaran::date ORDER BY tanggal_pengeluaran::date
             `, [mulai, akhir]);
 
             tahap = "mengelompokkan transaksi bulanan";
             const monthlyTransactionResult = await db.query(`
-                SELECT to_char(tanggal_transaksi, 'YYYY-MM') AS bulan,
+                SELECT to_char(date_trunc('month', tanggal_transaksi), 'YYYY-MM') AS bulan,
                     COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PENJUALAN'), 0) AS penjualan,
                     COALESCE(SUM(total) FILTER (WHERE jenis_transaksi = 'PEMBELIAN'), 0) AS pembelian
                 FROM transaksi WHERE tanggal_transaksi::date BETWEEN $1::date AND $2::date
@@ -83,7 +83,7 @@ module.exports = function registerFinancialReportRoutes(app, db) {
 
             tahap = "menghitung laba kotor bulanan";
             const monthlyProfitResult = await db.query(`
-                SELECT to_char(t.tanggal_transaksi, 'YYYY-MM') AS bulan,
+                SELECT to_char(date_trunc('month', t.tanggal_transaksi), 'YYYY-MM') AS bulan,
                     COALESCE(SUM((dt.harga_satuan - dt.modal_satuan) * dt.jumlah), 0) AS laba_kotor
                 FROM transaksi t INNER JOIN detail_transaksi dt ON dt.id_transaksi = t.id_transaksi
                 WHERE t.jenis_transaksi = 'PENJUALAN'
@@ -93,7 +93,7 @@ module.exports = function registerFinancialReportRoutes(app, db) {
 
             tahap = "mengelompokkan pengeluaran bulanan";
             const monthlyExpenseResult = await db.query(`
-                SELECT to_char(tanggal_pengeluaran, 'YYYY-MM') AS bulan, COALESCE(SUM(jumlah), 0) AS pengeluaran
+                SELECT to_char(date_trunc('month', tanggal_pengeluaran), 'YYYY-MM') AS bulan, COALESCE(SUM(jumlah), 0) AS pengeluaran
                 FROM pengeluaran WHERE tanggal_pengeluaran::date BETWEEN $1::date AND $2::date
                 GROUP BY date_trunc('month', tanggal_pengeluaran) ORDER BY date_trunc('month', tanggal_pengeluaran)
             `, [mulai, akhir]);

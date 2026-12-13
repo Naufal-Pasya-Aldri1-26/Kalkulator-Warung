@@ -1,85 +1,26 @@
-(() => {
-    const $ = id => document.getElementById(id);
-    const form = $('history-filter');
-    const start = $('history-start');
-    const end = $('history-end');
-    const rows = $('stock-history-rows');
-    const message = $('history-message');
-    const moneyNumber = value => new Intl.NumberFormat('id-ID').format(Number(value) || 0);
-
-    function localDateString(date) {
-        const pad = value => String(value).padStart(2, '0');
-        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+'use strict';
+(m=>{
+  m.innerHTML=ph('Riwayat Stok','Catatan setiap perubahan stok: pembelian, penjualan, dan stok opname.')+`<section class="card">${dr('fa','fb')}<p class="cnt" id="ct" aria-live="polite"></p><div class="tw"><table class="t"><thead><tr><th>Tanggal</th><th>Barang</th><th>Jenis</th><th class="n">Perubahan</th><th>Keterangan</th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  const KL={PEMBELIAN:'beli',PENJUALAN:'jual',STOK_OPNAME:'opname'},KT={beli:'Pembelian',jual:'Penjualan',opname:'Stok opname'};
+  let tok=0;
+  const draw=async()=>{const a=$('#fa').value,b=$('#fb').value;
+    if(!a||!b||a>b){$('#de').textContent='Tanggal awal harus sebelum atau sama dengan tanggal akhir.';return}$('#de').textContent='';
+    const my=++tok;$('#ct').textContent='Memuat data…';$('#tb').innerHTML='<tr><td colspan="5" class="empty" role="status">Memuat data…</td></tr>';
+    try{
+      const r=(await api(`/api/riwayat-stok?mulai=${encodeURIComponent(a)}&akhir=${encodeURIComponent(b)}`)).map(x=>{
+        const k=KL[x.jenis_perubahan]||'opname';
+        const note=x.keterangan||(k==='opname'&&x.stok_sebelum!=null?`Stok opname: ${x.stok_sebelum} → ${x.stok_sesudah}`:'');
+        return{d:dt(x.tanggal_perubahan),n:x.nama_barang,k,q:Number(x.perubahan),note};
+      });
+      if(my!==tok)return;
+      $('#ct').textContent=`Menampilkan ${r.length} catatan${r.length>=500?' terbaru (maksimum 500)':''}`;
+      $('#tb').innerHTML=r.map(x=>`<tr><td data-l="Tanggal">${x.d?fd(x.d):'—'}</td><td class="nm">${esc(x.n)}</td><td data-l="Jenis"><span class="bd ${x.k}"><i></i>${KT[x.k]}</span></td><td class="n" data-l="Perubahan"><b class="${x.q>0?'pos':x.q<0?'min':'mu'}">${x.q>0?'+':x.q<0?'−':''}${Math.abs(x.q)}</b></td><td data-l="Keterangan">${esc(x.note)||'—'}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">Tidak ada perubahan stok pada rentang ini.</td></tr>';
+    }catch(e){
+      if(my!==tok||e.status===401)return;
+      $('#ct').textContent='';
+      if(e.status===400){$('#de').textContent=e.message;$('#tb').innerHTML='';return}
+      $('#tb').innerHTML='<tr><td colspan="5" class="empty" id="te" role="alert"></td></tr>';showErr($('#te'),e,draw,false);
     }
-    function addCell(tr, value, className = '') {
-        const td = tr.insertCell();
-        td.textContent = value == null || value === '' ? '—' : String(value);
-        if (className) td.className = className;
-        return td;
-    }
-    function formatDate(value) {
-        if (!value) return '—';
-        const safe = String(value).replace(' ', 'T');
-        const date = new Date(safe);
-        return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('id-ID');
-    }
-    function label(kind) {
-        return ({ PEMBELIAN: 'Pembelian / stok masuk', PENJUALAN: 'Penjualan / stok keluar', STOK_OPNAME: 'Stok opname' })[kind] || kind;
-    }
-
-    async function loadHistory(event) {
-        if (event) event.preventDefault();
-        if (!start.value || !end.value || start.value > end.value) {
-            message.textContent = 'Pilih rentang tanggal yang valid.';
-            return;
-        }
-        const reload = $('history-reload');
-        reload.disabled = true;
-        message.textContent = 'Memuat riwayat perubahan stok...';
-        try {
-            const query = new URLSearchParams({ mulai: start.value, akhir: end.value });
-            const response = await fetch(`/api/riwayat-stok?${query}`, {
-                credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }
-            });
-            const text = await response.text();
-            let data;
-            try { data = text ? JSON.parse(text) : []; }
-            catch { throw new Error(`Server tidak mengirim JSON yang valid (HTTP ${response.status}).`); }
-            if (!response.ok) throw new Error(data.error || `Permintaan gagal (HTTP ${response.status}).`);
-            if (!Array.isArray(data)) throw new Error('Format riwayat stok tidak sesuai.');
-
-            rows.replaceChildren();
-            if (!data.length) {
-                const tr = rows.insertRow();
-                addCell(tr, 'Belum ada perubahan stok pada periode ini.').colSpan = 7;
-            } else {
-                for (const item of data) {
-                    const tr = rows.insertRow();
-                    addCell(tr, formatDate(item.tanggal_perubahan));
-                    addCell(tr, label(item.jenis_perubahan));
-                    addCell(tr, item.nama_barang);
-                    const change = Number(item.perubahan) || 0;
-                    addCell(tr, change > 0 ? `+${moneyNumber(change)}` : moneyNumber(change), change > 0 ? 'stock-positive' : change < 0 ? 'stock-negative' : '');
-                    addCell(tr, item.stok_sebelum == null ? '—' : moneyNumber(item.stok_sebelum));
-                    addCell(tr, item.stok_sesudah == null ? '—' : moneyNumber(item.stok_sesudah));
-                    addCell(tr, item.keterangan);
-                }
-            }
-            message.textContent = `${moneyNumber(data.length)} catatan ditemukan. Maksimal 500 catatan terbaru ditampilkan.`;
-        } catch (error) {
-            rows.replaceChildren();
-            const tr = rows.insertRow();
-            addCell(tr, error.message).colSpan = 7;
-            message.textContent = `Riwayat stok gagal dimuat: ${error.message}`;
-        } finally {
-            reload.disabled = false;
-        }
-    }
-
-    const today = new Date();
-    start.value = localDateString(new Date(today.getFullYear(), today.getMonth(), 1));
-    end.value = localDateString(today);
-    form.addEventListener('submit', loadHistory);
-    $('history-reload').addEventListener('click', () => loadHistory());
-    loadHistory();
-})();
+  };
+  $('#fa').onchange=$('#fb').onchange=draw;draw();
+})($('#main'));

@@ -1,73 +1,22 @@
-(() => {
-    const $ = id => document.getElementById(id);
-    const daftar = $("daftar-riwayat");
-    const pesan = $("pesan");
-    const tombol = $("muat-ulang");
-    const rupiah = value => new Intl.NumberFormat("id-ID", {
-        style: "currency", currency: "IDR", maximumFractionDigits: 2
-    }).format(Number(value) || 0);
-
-    async function loadRiwayat() {
-        tombol.disabled = true;
-        pesan.textContent = "Memuat riwayat...";
-        try {
-            const response = await fetch("/riwayat-transaksi");
-            const text = await response.text();
-            let data;
-            try { data = text ? JSON.parse(text) : {}; }
-            catch { throw new Error(`Server tidak mengirim JSON yang valid (HTTP ${response.status}).`); }
-            if (!response.ok) throw new Error(data.error || `Permintaan gagal (HTTP ${response.status}).`);
-            if (!Array.isArray(data)) throw new Error("Format riwayat transaksi tidak sesuai.");
-
-            daftar.replaceChildren();
-            if (data.length === 0) {
-                const tr = document.createElement("tr");
-                const td = document.createElement("td");
-                td.colSpan = 10;
-                td.textContent = "Belum ada transaksi yang tercatat.";
-                tr.appendChild(td);
-                daftar.appendChild(tr);
-            } else {
-                for (const row of data) {
-                    const tr = document.createElement("tr");
-                    const date = row.tanggal_transaksi
-                        ? new Date(String(row.tanggal_transaksi).replace(" ", "T")).toLocaleString("id-ID")
-                        : "—";
-                    const values = [
-                        row.id_transaksi,
-                        date,
-                        row.jenis_transaksi,
-                        row.nama_barang || "—",
-                        row.jumlah ?? "—",
-                        row.harga_satuan == null ? "—" : rupiah(row.harga_satuan),
-                        row.subtotal == null ? "—" : rupiah(row.subtotal),
-                        row.keuntungan_kotor == null ? rupiah(0) : rupiah(row.keuntungan_kotor),
-                        rupiah(row.total_transaksi),
-                        row.catatan || "—"
-                    ];
-                    for (const value of values) {
-                        const td = document.createElement("td");
-                        td.textContent = String(value ?? "—");
-                        tr.appendChild(td);
-                    }
-                    daftar.appendChild(tr);
-                }
-            }
-            pesan.textContent = `Riwayat berhasil dimuat (${data.length} baris detail transaksi).`;
-        } catch (error) {
-            daftar.replaceChildren();
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 10;
-            td.textContent = `Riwayat gagal dimuat: ${error.message}`;
-            tr.appendChild(td);
-            daftar.appendChild(tr);
-            pesan.textContent = error.message;
-        } finally {
-            tombol.disabled = false;
-        }
-    }
-
-    tombol.addEventListener("click", loadRiwayat);
-    loadRiwayat();
-})();
+'use strict';
+(m=>{
+  m.innerHTML=ph('Riwayat Transaksi','Daftar semua penjualan dan pembelian barang. Hanya untuk dilihat.')+`<div id="rx">${loading('Memuat transaksi…')}</div>`;
+  /* GET /riwayat-transaksi mengembalikan satu baris per detail barang; kelompokkan per id_transaksi. */
+  const group=rows=>{
+    const g=new Map();
+    rows.forEach(r=>{
+      let t=g.get(r.id_transaksi);
+      if(!t){t={id:r.id_transaksi,d:dt(r.tanggal_transaksi),type:r.jenis_transaksi==='PENJUALAN'?'jual':'beli',note:r.catatan||'',total:Number(r.total_transaksi)||0,laba:0,items:[]};g.set(r.id_transaksi,t)}
+      if(r.id_detail!=null){const k=Number(r.keuntungan_kotor)||0;t.items.push({n:r.nama_barang,q:Number(r.jumlah),pr:Number(r.harga_satuan),sub:Number(r.subtotal),k});if(t.type==='jual')t.laba+=k}
+    });
+    return [...g.values()];
+  };
+  const draw=r=>{
+    $('#rx').innerHTML=r.map((t,i)=>`<details class="tx" ${i<2?'open':''}><summary><span>${t.d?fd(t.d):'—'}</span><span class="bd ${t.type}"><i></i>${t.type==='jual'?'Penjualan':'Pembelian'}</span><span class="mu">${esc(t.note)||'Tanpa catatan'}</span><b>${rp(t.total)}</b><span class="${t.type==='jual'?'pos':'mu'}">${t.type==='jual'?'Laba '+rp(t.laba):'—'}</span></summary><div class="tw"><table class="t"><thead><tr><th>Barang</th><th class="n">Jumlah</th><th class="n">Harga satuan</th><th class="n">Subtotal</th>${t.type==='jual'?'<th class="n">Keuntungan kotor</th>':''}</tr></thead><tbody>${t.items.map(x=>`<tr><td class="nm">${esc(x.n)}</td><td class="n" data-l="Jumlah">${x.q}</td><td class="n" data-l="Harga satuan">${rp(x.pr)}</td><td class="n" data-l="Subtotal">${rp(x.sub)}</td>${t.type==='jual'?`<td class="n" data-l="Keuntungan">${rp(x.k)}</td>`:''}</tr>`).join('')}</tbody></table></div></details>`).join('')||'<div class="card empty">Belum ada transaksi.</div>';
+  };
+  const load=async()=>{
+    try{draw(group(await api('/riwayat-transaksi')))}
+    catch(e){showErr($('#rx'),e,load)}
+  };
+  load();
+})($('#main'));

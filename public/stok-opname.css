@@ -1,19 +1,3 @@
-.stock-intro, .stock-help { color: var(--muted, #64748b); }
-.stock-panel, .stock-warning { margin-top: 18px; }
-.stock-note-field { max-width: 520px; margin: 12px 0 18px; }
-.stock-note-field label { display: block; margin-bottom: 6px; font-weight: 650; }
-.stock-note-field input { width: 100%; }
-.stock-table-wrap { width: 100%; overflow-x: auto; }
-.stock-table-wrap table { width: 100%; min-width: 590px; }
-.stock-count-input { width: 120px; min-width: 90px; }
-.stock-difference { font-weight: 700; white-space: nowrap; }
-.stock-positive { color: #177245; }
-.stock-negative, .stock-invalid { color: #b42332; }
-.stock-zero { color: #64748b; }
-.stock-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
-.stock-actions button { min-height: 42px; }
-.stock-actions .secondary { background: #edf1f5; color: #263445; }
-#stocktake-message { min-height: 24px; margin-top: 12px; }
-.stock-warning { border: 1px solid var(--line, #e3eaf2); border-radius: 12px; padding: 14px 16px; }
-.stock-warning p { margin-bottom: 0; line-height: 1.55; }
-@media (max-width: 600px) { .stock-actions { flex-direction: column; } .stock-actions button { width: 100%; } }
+/* Stok opname */
+.diff{font-weight:700;font-variant-numeric:tabular-nums}
+.t input[type=number]{max-width:110px;text-align:right}

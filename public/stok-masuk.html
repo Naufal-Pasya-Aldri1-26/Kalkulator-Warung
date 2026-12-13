@@ -1,99 +1,23 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Stok Masuk - WarungDB</title>
-    <link rel="stylesheet" href="style.css">
-    <script src="stok-masuk.js" defer></script>
-    <script src="navigation.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stok Masuk — WarungDB</title>
+<link rel="stylesheet" href="style.css">
 </head>
-<body>
-    <main class="container">
-        <h1>Stok Masuk</h1>
-        <p>Catat pembelian barang untuk menambah persediaan warung.</p>
-
-        <nav id="menu-utama" aria-label="Navigasi utama"></nav>
-
-        <section>
-            <h2>Tambah Barang yang Dibeli</h2>
-
-            <form id="form-item">
-                <div class="form-group">
-                    <label for="barang-select">Pilih Barang</label>
-                    <select id="barang-select" required>
-                        <option value="">Memuat barang...</option>
-                    </select>
-                </div>
-
-                <div class="form-group">
-                    <label for="jumlah">Jumlah Dibeli</label>
-                    <input
-                        type="number"
-                        id="jumlah"
-                        min="1"
-                        step="1"
-                        value="1"
-                        required
-                    >
-                </div>
-
-                <div class="form-group">
-                    <label for="harga-satuan">Harga Beli per Unit (Rp)</label>
-                    <input
-                        type="number"
-                        id="harga-satuan"
-                        min="0"
-                        max="9999999999.99"
-                        step="0.01"
-                        required
-                    >
-                </div>
-
-                <button type="submit">Tambahkan ke Daftar</button>
-            </form>
-        </section>
-
-        <section>
-            <h2>Daftar Pembelian</h2>
-
-            <table>
-                <thead>
-                    <tr>
-                        <th>Barang</th>
-                        <th>Jumlah</th>
-                        <th>Harga per Unit</th>
-                        <th>Subtotal</th>
-                        <th>Aksi</th>
-                    </tr>
-                </thead>
-                <tbody id="daftar-pembelian">
-                    <tr>
-                        <td colspan="5">Belum ada barang yang ditambahkan.</td>
-                    </tr>
-                </tbody>
-            </table>
-
-            <h3>Total Pembelian: <span id="total-pembelian">Rp0</span></h3>
-
-            <form id="form-pembelian">
-                <div class="form-group">
-                    <label for="catatan">Catatan (opsional)</label>
-                    <input
-                        type="text"
-                        id="catatan"
-                        maxlength="255"
-                        placeholder="Contoh: Pembelian dari pemasok"
-                    >
-                </div>
-
-                <button type="submit" id="simpan-pembelian">
-                    Simpan Transaksi Pembelian
-                </button>
-            </form>
-
-            <p id="pesan" role="status" aria-live="polite"></p>
-        </section>
-    </main>
+<body data-page="masuk">
+<a class="skip" href="#main">Lewati ke konten</a>
+<div class="app">
+<aside class="sb" id="sb" aria-label="Menu utama"></aside>
+<div>
+<header class="tb"><button class="btn s ic" id="mb" aria-label="Buka menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>WarungDB</b></header>
+<main id="main"></main>
+</div>
+</div>
+<dialog id="dlg"></dialog>
+<div id="ts" aria-live="polite"></div>
+<script src="navigation.js"></script>
+<script src="stok-masuk.js"></script>
 </body>
 </html>

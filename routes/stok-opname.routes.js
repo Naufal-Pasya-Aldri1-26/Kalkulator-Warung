@@ -175,7 +175,7 @@ module.exports = function registerStockOpnameRoutes(app, db) {
                     SELECT
                         CONCAT('TRX-', dt.id_detail) AS id_riwayat,
                         t.tanggal_transaksi AS tanggal_perubahan,
-                        t.jenis_transaksi AS jenis_perubahan,
+                        t.jenis_transaksi::text AS jenis_perubahan,
                         b.id_barang, b.nama_barang,
                         CASE WHEN t.jenis_transaksi = 'PEMBELIAN' THEN dt.jumlah ELSE -dt.jumlah END AS perubahan,
                         NULL::integer AS stok_sebelum,
