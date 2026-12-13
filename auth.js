@@ -109,7 +109,6 @@ function createAuth({
         throw new Error("SESSION_SECRET harus memiliki minimal 32 karakter.");
     }
 
-    const activeSessions = new Map();
     const loginAttempts = new Map();
 
     function sign(payload) {
@@ -153,9 +152,8 @@ function createAuth({
             return null;
         }
 
-        const active = activeSessions.get(payload.sid);
-        if (!active || active.exp !== payload.exp) return null;
-        return { sid: payload.sid, username: active.username, exp: active.exp };
+        if (typeof payload.u !== "string" || !safeStringEqual(payload.u, adminUsername)) return null;
+        return { sid: payload.sid, username: adminUsername, exp: payload.exp };
     }
 
     function setSessionCookie(res, token) {
@@ -231,16 +229,13 @@ function createAuth({
         const sid = crypto.randomBytes(32).toString("hex");
         const exp = now + SESSION_DURATION_SECONDS;
 
-        // Server-side session registry allows logout to invalidate the session immediately.
-        activeSessions.set(sid, { username: adminUsername, exp });
-        const token = sign({ sid, exp });
+        // Sesi disimpan di cookie bertanda tangan (stateless).
+        const token = sign({ sid, exp, u: adminUsername });
         setSessionCookie(res, token);
         return res.json({ message: "Login berhasil." });
     }
 
     function logout(req, res) {
-        const session = getSession(req);
-        if (session) activeSessions.delete(session.sid);
         clearSessionCookie(res);
         return res.json({ message: "Logout berhasil." });
     }
